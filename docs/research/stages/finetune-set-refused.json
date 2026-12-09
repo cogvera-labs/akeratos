@@ -1,0 +1,9 @@
+{
+ "about": "Instruction rows that IFEval's own checker refused, by parent and form (tests/hardware/ifeval_rows.py, its language detector seeded with 0). `python -m akeratos.post.instruct --refused` leaves each out.",
+ "refused": [
+  {
+   "parent": "dolci-qwen3-32b:filtered_wc_sample_500k-request-425-753",
+   "form": "uppercase"
+  }
+ ]
+}

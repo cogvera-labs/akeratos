@@ -13,7 +13,7 @@ per-row absmax scale and stochastic rounding, and F32 is the test oracle. The ro
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import mlx.core as mx
@@ -36,29 +36,31 @@ def round_key(seed: int, step: int, shard: int) -> mx.array:
     return mx.random.key(derive(seed, "table.round", step, shard))
 
 
-def sr_bf16(x: mx.array, key: mx.array) -> mx.array:
+def sr_bf16(x: mx.array, key: mx.array, rand: mx.array | None = None) -> mx.array:
     """Unbiased stochastic rounding of FP32 to BF16: add 16 random low bits, truncate."""
     bits = x.view(mx.uint32)
-    r = mx.random.randint(0, 1 << 16, x.shape, dtype=mx.uint32, key=key)
+    r = mx.random.randint(0, 1 << 16, x.shape, dtype=mx.uint32, key=key) if rand is None else rand
     high = mx.array(0xFFFF0000, dtype=mx.uint32)
     return ((bits + r) & high).view(mx.float32).astype(mx.bfloat16)
 
 
-def sr_int8(x: mx.array, key: mx.array) -> tuple[mx.array, mx.array]:
+def sr_int8(x: mx.array, key: mx.array, rand: mx.array | None = None) -> tuple[mx.array, mx.array]:
     """INT8 rows in [-127, 127] and their FP32 absmax scales; zero rows stay zero."""
     scale = mx.maximum(mx.max(mx.abs(x), axis=1), 1e-30) / 127.0
-    u = mx.random.uniform(shape=x.shape, key=key)
+    u = mx.random.uniform(shape=x.shape, key=key) if rand is None else rand
     return mx.clip(mx.floor(x / scale[:, None] + u), -127, 127).astype(mx.int8), scale
 
 
-def encode(x: mx.array, fmt: str, stochastic: bool, key: mx.array) -> Shard:
+def encode(
+    x: mx.array, fmt: str, stochastic: bool, key: mx.array, rand: mx.array | None = None
+) -> Shard:
     """FP32 rows [n, w] in the stored format's fields."""
     if fmt == "F32":
         return {"rows": x}
     if fmt == "F1":
-        q, scale = sr_int8(x, key)
+        q, scale = sr_int8(x, key, rand)
         return {"rows": q, "scale": scale}
-    return {"rows": sr_bf16(x, key) if stochastic else x.astype(mx.bfloat16)}
+    return {"rows": sr_bf16(x, key, rand) if stochastic else x.astype(mx.bfloat16)}
 
 
 def decode(fields: Shard, fmt: str) -> mx.array:
@@ -165,7 +167,29 @@ class ShardStore:
             )
             raise ShardCopiedError(msg)
 
-    def save(self, path: Path, row_starts: list[int]) -> list[str]:
+    def write_back_many(self, updates: Sequence[tuple[int, mx.array, Shard]]) -> None:
+        """Scatter evaluated `values` into each shard in `updates` with one evaluation."""
+        if not updates:
+            return
+        before = self._active()
+        touched: list[mx.array] = []
+        for s, rows, values in updates:
+            sh = self._shards[s]
+            for name, value in values.items():
+                sh[name][rows] = value
+            touched.extend(sh.values())
+        evaluate(touched)
+        grew = self._active() - before
+        limit = min(self._nbytes[s] for s, _, _ in updates) // 2
+        if grew > limit:
+            shards = [s for s, _, _ in updates]
+            msg = (
+                f"shards {shards}: write-back allocated {grew / 1e9:.2f} GB; a view, an "
+                "unevaluated op or a NumPy view still references a shard"
+            )
+            raise ShardCopiedError(msg)
+
+    def save(self, path: Path, row_starts: list[int], *, sync: bool = True) -> list[str]:
         """Write and flush one safetensors file per shard into `path`, with no second copy.
 
         Each file holds the shard's fields in sorted key order, since MLX's bytes follow the
@@ -183,7 +207,8 @@ class ShardStore:
                 "row_count": str(self.rows(s)),
             }
             save_safetensors(path / names[-1], {k: sh[k] for k in sorted(sh)}, meta)
-            fsync(path / names[-1])
+            if sync:
+                fsync(path / names[-1])
         return names
 
     @classmethod

@@ -518,7 +518,7 @@ def test_mask_base_scores_a_fine_tune_over_its_base_softmax(tmp_path: Path) -> N
     assert own["raw"]["bpb"] > base["raw"]["bpb"]  # two more ids share the softmax
     assert (base["mask"], "mask" in own) == ("base", False)
     other = replace(tuned, masked_ids=(*tuned.masked_ids, 100))
-    assert heldout._base_mask(other).masked_ids == (*range(1, 17), 100)  # added to its own mask
+    assert heldout.base_mask(other).masked_ids == (*range(1, 17), 100)  # added to its own mask
 
 
 def test_mask_base_gives_the_base_record_with_the_table_on(

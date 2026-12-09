@@ -16,18 +16,20 @@ This equals dense Adam (β₁ 0, row-wise v) over every row at every event. Unde
 per_row the correction is √(1 - β₂^n_j) instead, with n_j the row's own event count.
 """
 
+import functools
 import json
 import math
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import mlx.core as mx
 import numpy as np
 import numpy.typing as npt
 
-from akeratos._compat.mlx_seam import evaluate
+from akeratos._compat.mlx_seam import compile_shapeless, evaluate
 from akeratos.errors import AkeratosError, ConfigError
 from akeratos.rng import derive
 from akeratos.table.config import TableConfig
@@ -41,10 +43,114 @@ from akeratos.table.shards import (
     fsync,
     round_key,
     row_fields,
+    sr_bf16,
     zeros,
 )
 
 READS = "reads.npy"  # the per-row read counts beside a table's shards
+
+
+class F2StochasticUpdater(Protocol):
+    """Fused Metal F2 stochastic row-Adam updater injected from `akeratos.flash`."""
+
+    def __call__(
+        self,
+        r_in: mx.array,
+        v_in: mx.array,
+        stamp_in: mx.array,
+        count_in: mx.array,
+        g: mx.array,
+        rand: mx.array,
+        *,
+        e: int,
+        per_row: bool,
+        beta2: float,
+        eps: float,
+        step_size: float,
+        rate: float,
+        decay: float,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]: ...
+
+
+_UpdateFn = Callable[
+    [
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+        mx.array,
+    ],
+    tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array],
+]
+
+
+def _update_rand(
+    fmt: str,
+    stochastic: bool,
+    shape: tuple[int, int],
+    seed: int,
+    step: int,
+    shard: int,
+    zero_f: mx.array,
+) -> mx.array:
+    if fmt == "F1":
+        return mx.random.uniform(shape=shape, key=round_key(seed, step, shard))
+    if fmt == "F2" and stochastic:
+        return mx.random.randint(
+            0, 1 << 16, shape, dtype=mx.uint32, key=round_key(seed, step, shard)
+        )
+    return zero_f
+
+
+@functools.lru_cache(maxsize=16)
+def _update_kernel(
+    fmt: str, stochastic: bool, per_row: bool, has_decay: bool, beta2: float, eps: float
+) -> _UpdateFn:
+    def step(
+        r_raw: mx.array,
+        scale_in: mx.array,
+        v_in: mx.array,
+        stamp_in: mx.array,
+        count_in: mx.array,
+        g: mx.array,
+        rand: mx.array,
+        e_arr: mx.array,
+        step_size: mx.array,
+        rate: mx.array,
+        decay: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+        b2 = mx.array(beta2, mx.float32)
+        r = (
+            r_raw.astype(mx.float32) * scale_in[:, None]
+            if fmt == "F1"
+            else r_raw.astype(mx.float32)
+        )
+        missed = (e_arr - 1 - stamp_in).astype(mx.float32)
+        mean_sq = mx.mean(g * g, axis=1)
+        v_new = v_in * mx.power(b2, missed) * b2 + (1.0 - beta2) * mean_sq
+        n_new = count_in + 1 if per_row else count_in
+        size = (
+            rate * mx.sqrt(1.0 - mx.power(b2, n_new.astype(mx.float32)))[:, None]
+            if per_row
+            else step_size
+        )
+        u = g / (mx.sqrt(v_new)[:, None] + eps) * size
+        if has_decay:
+            u = u + mx.where(u * r > 0, r * decay, 0.0)
+        r_next = r - u
+        stamp_new = mx.zeros_like(stamp_in) + e_arr
+        if fmt == "F2" and stochastic:
+            return r_next, scale_in, v_new, stamp_new, n_new, mx.sum(mean_sq)
+        enc = encode(r_next, fmt, stochastic, e_arr, rand)
+        return enc["rows"], enc.get("scale", scale_in), v_new, stamp_new, n_new, mx.sum(mean_sq)
+
+    return compile_shapeless(step)
 
 
 def hex64(x: int) -> str:
@@ -85,13 +191,17 @@ class Table:
         cfg: TableConfig,
         active_memory: MemoryCounter,
         store: ShardStore | None = None,
+        *,
+        f2_updater: F2StochasticUpdater | None = None,
     ) -> None:
         self.cfg = cfg.validate()
         self.rows = cfg.rows()
         self.rps = cfg.rows_per_shard()
         self.mults = multipliers(cfg.seed, cfg.orders, cfg.heads)
         self.event = 0
+        self.last_grad_sq = 0.0
         self.reads: npt.NDArray[np.int64] | None = None
+        self.f2_updater: F2StochasticUpdater | None = f2_updater
         per_row = cfg.bias == "per_row"
         if store is None:
             shards = [
@@ -112,30 +222,24 @@ class Table:
         """Working-set rows for a B x T batch, the zero pad included."""
         return 1 + B * T * self.cfg.lookups()
 
-    def keys(self, ids: npt.ArrayLike) -> npt.NDArray[np.int64]:
+    def keys(self, ids: npt.ArrayLike, *, trusted: bool = False) -> npt.NDArray[np.int64]:
         """Global row ids [B, T, k·h] for ids [B, T]."""
         c = self.cfg
-        return keys(ids, c.orders, self.mults, c.rows_per_slot(), c.heads)
+        return keys(ids, c.orders, self.mults, c.rows_per_slot(), c.heads, trusted=trusted)
 
     def track_reads(self) -> None:
-        """Count every later `gather`'s lookups per row, from zero (a fresh training run).
-
-        Each token adds k·h lookups, a skipped step's included, so the counts depend only on the
-        ids, the hash seed and the data order.
-        """
+        """Count every later `gather`'s lookups per row, from zero (a fresh training run)."""
         self.reads = np.zeros(self.rows, np.int64)
 
     # ---- working set ----------------------------------------------------------------------
-    def gather(self, rows: npt.NDArray[np.int64]) -> WorkingSet:
-        """The working set of global row ids [B, T, k·h]; adds to `reads` when tracking.
-
-        W holds a zero row, then the touched rows shard by shard, then zero rows up to `u_max`,
-        so the compiled step always sees one shape.
-        """
+    def gather(self, rows: npt.NDArray[np.int64], *, evaluated: bool = True) -> WorkingSet:
+        """The working set of global row ids [B, T, k·h]; adds to `reads` when tracking."""
         B, T, k = rows.shape
-        uniq, inv, n = np.unique(rows.reshape(-1), return_inverse=True, return_counts=True)
         if self.reads is not None:
+            uniq, inv, n = np.unique(rows.reshape(-1), return_inverse=True, return_counts=True)
             self.reads[uniq] += n
+        else:
+            uniq, inv = np.unique(rows.reshape(-1), return_inverse=True)
         idx = (1 + inv).reshape(B, T, k).astype(np.int32)
         edges = np.arange(len(self.store) + 1, dtype=np.int64) * self.rps
         bounds = np.searchsorted(uniq, edges)
@@ -154,10 +258,83 @@ class Table:
             off += b - a
         parts.append(mx.zeros((self.u_max(B, T) - off, rw), mx.float32))
         W = mx.concatenate(parts, axis=0)
-        evaluate(W)
+        if evaluated:
+            evaluate(W)
         return WorkingSet(W, mx.array(idx), tuple(plan))
 
     # ---- the replay row-Adam --------------------------------------------------------------
+    def _shard_step(
+        self,
+        t: Touch,
+        g_w: mx.array,
+        e: int,
+        rate: float,
+        decay: float,
+        step: int,
+        step_size_val: float,
+        kernel: _UpdateFn,
+        scalars: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array],
+    ) -> tuple[mx.array, dict[str, mx.array], mx.array]:
+        c = self.cfg
+        per_row = c.bias == "per_row"
+        stochastic = c.rounding == "stochastic"
+        state = ("v", "stamp", "count") if per_row else ("v", "stamp")
+        e_arr, step_size, rate_arr, decay_arr, zero_f, zero_i = scalars
+        rows = mx.array(t.local)
+        got = self.store.take(t.shard, (*row_fields(c.fmt), *state), rows, evaluated=False)
+        g = g_w[t.offset : t.offset + len(t.local)]
+        if g.dtype != mx.float32:
+            g = g.astype(mx.float32)
+        rand = _update_rand(
+            c.fmt, stochastic, (len(t.local), c.row_width()), c.seed, step, t.shard, zero_f
+        )
+        if (
+            c.fmt == "F2"
+            and stochastic
+            and self.f2_updater is not None
+            and mx.default_device() == mx.gpu
+        ):
+            out_rows, v_new, stamp_new, n_new, gsq = self.f2_updater(
+                got["rows"],
+                got["v"],
+                got["stamp"],
+                got.get("count", zero_i),
+                g,
+                rand,
+                e=e,
+                per_row=per_row,
+                beta2=c.beta2,
+                eps=c.eps,
+                step_size=step_size_val,
+                rate=rate,
+                decay=decay,
+            )
+            vals: dict[str, mx.array] = {"rows": out_rows, "v": v_new, "stamp": stamp_new}
+            if per_row:
+                vals["count"] = n_new
+            return rows, vals, gsq
+        out_rows, out_scale, v_new, stamp_new, n_new, gsq = kernel(
+            got["rows"],
+            got.get("scale", zero_f),
+            got["v"],
+            got["stamp"],
+            got.get("count", zero_i),
+            g,
+            rand,
+            e_arr,
+            step_size,
+            rate_arr,
+            decay_arr,
+        )
+        if c.fmt == "F2" and stochastic:
+            out_rows = sr_bf16(out_rows, e_arr, rand)
+        vals = {"rows": out_rows, "v": v_new, "stamp": stamp_new}
+        if c.fmt == "F1":
+            vals["scale"] = out_scale
+        if per_row:
+            vals["count"] = n_new
+        return rows, vals, gsq
+
     def update(
         self,
         g_w: mx.array,
@@ -166,45 +343,38 @@ class Table:
         decay: float,
         step: int,
     ) -> int:
-        """One update event on the rows of `plan` (a working set's, or `Accumulator.take`'s).
-
-        `g_w` holds each touched row's gradient at its `Touch.offset`; returns the event number.
-        The caller makes no call on a skipped step, so neither the event counter nor any stamp
-        moves. A write-back that copies a shard raises the store's `ShardCopiedError`.
-        """
+        """One update event on the rows of `plan` (a working set's, or `Accumulator.take`'s)."""
         c = self.cfg
         self.event += 1
         e = self.event
-        b2 = mx.array(c.beta2, mx.float32)
-        step_size = rate * math.sqrt(1.0 - c.beta2**e)
         per_row = c.bias == "per_row"
-        state = ("v", "stamp", "count") if per_row else ("v", "stamp")
+        stochastic = c.rounding == "stochastic"
+        kernel = _update_kernel(c.fmt, stochastic, per_row, bool(decay), c.beta2, c.eps)
+        step_size_val = rate * math.sqrt(1.0 - c.beta2**e)
+        scalars = (
+            mx.array(e, mx.int32),
+            mx.array(step_size_val, mx.float32),
+            mx.array(rate, mx.float32),
+            mx.array(decay, mx.float32),
+            mx.zeros((), mx.float32),
+            mx.zeros((), mx.int32),
+        )
         new: list[tuple[int, mx.array, dict[str, mx.array]]] = []
+        gsqs: list[mx.array] = []
         for t in plan:
-            rows = mx.array(t.local)
-            got = self.store.take(t.shard, (*row_fields(c.fmt), *state), rows, evaluated=False)
-            g = g_w[t.offset : t.offset + len(t.local)].astype(mx.float32)
-            r = decode(got, c.fmt)
-            missed = (e - 1 - got["stamp"]).astype(mx.float32)
-            v = got["v"] * mx.power(b2, missed)
-            v = v * b2 + (1 - c.beta2) * mx.mean(g * g, axis=1)
-            size: mx.array | float = step_size
-            vals: dict[str, mx.array] = {}
-            if per_row:
-                n = got["count"] + 1
-                size = rate * mx.sqrt(1.0 - mx.power(b2, n.astype(mx.float32)))[:, None]
-                vals["count"] = n
-            u = g / (mx.sqrt(v)[:, None] + c.eps) * size
-            if decay:
-                u = u + mx.where(u * r > 0, r * decay, 0.0)
-            key = round_key(c.seed, step, t.shard)
-            vals |= encode(r - u, c.fmt, c.rounding == "stochastic", key)
-            vals |= {"v": v, "stamp": mx.full(rows.shape, e, mx.int32)}
+            rows, vals, gsq = self._shard_step(
+                t, g_w, e, rate, decay, step, step_size_val, kernel, scalars
+            )
             new.append((t.shard, rows, vals))
-        evaluate([a for _, rows, vals in new for a in (rows, *vals.values())])
-        while new:
-            s, rows, vals = new.pop(0)
-            self.store.write_back(s, rows, vals)
+            gsqs.append(gsq)
+        evaluate([a for _, rows, vals in new for a in (rows, *vals.values())], gsqs)
+        self.last_grad_sq = float(sum((float(x) for x in gsqs), 0.0) * c.row_width())
+        if e == 1:
+            while new:
+                s, rows, vals = new.pop(0)
+                self.store.write_back(s, rows, vals)
+        else:
+            self.store.write_back_many(new)
         return e
 
     # ---- checkpoints ----------------------------------------------------------------------
@@ -213,11 +383,7 @@ class Table:
 
     @staticmethod
     def record(cfg: TableConfig, event: int) -> dict[str, Any]:
-        """`table.json` for `cfg` at `event`: geometry, row format, seeds, counter and β₂ history.
-
-        64-bit values are spelled by `hex64`. Before the first event the rows are all zero, so
-        `rows_state` is "zeros".
-        """
+        """`table.json` for `cfg` at `event`: geometry, row format, seeds, counter and β₂ history."""
         return {
             "schema": SCHEMA,
             "schema_minor": 0,
@@ -231,7 +397,7 @@ class Table:
                 [hex64(int(m)) for m in mm] for mm in multipliers(cfg.seed, cfg.orders, cfg.heads)
             ],
             "event": event,
-            "beta2_history": [{"from_event": 0, "beta2": cfg.beta2}],  # β₂ is pinned
+            "beta2_history": [{"from_event": 0, "beta2": cfg.beta2}],
             "rows_state": "stored" if event else "zeros",
             "delta_of": None,
         }
@@ -240,31 +406,29 @@ class Table:
         """This table's `table.json`."""
         return self.record(self.cfg, self.event)
 
-    def write(self, path: Path) -> list[str]:
-        """Write the shards and then `table.json` into the existing directory `path`, flushed.
-
-        This is the call a checkpoint writer that owns the directory's atomicity makes;
-        it returns the files written, the record last. At event 0 no shard is written. The read
-        counts, when tracked, go in the `READS` file before the record.
-        """
+    def write(self, path: Path, *, sync: bool = True) -> list[str]:
+        """Write the shards and then `table.json` into the existing directory `path`, flushed."""
         meta = self.meta()
-        names = self.store.save(path, self.row_starts()) if meta["rows_state"] == "stored" else []
+        names = (
+            self.store.save(path, self.row_starts(), sync=sync)
+            if meta["rows_state"] == "stored"
+            else []
+        )
         if self.reads is not None:
             with (path / READS).open("wb") as f:
                 np.save(f, self.reads, allow_pickle=False)
-            fsync(path / READS)
+            if sync:
+                fsync(path / READS)
             names.append(READS)
         record = path / "table.json"
         record.write_text(json.dumps(meta, indent=1, sort_keys=True))
-        fsync(record)
-        fsync(path)
+        if sync:
+            fsync(record)
+            fsync(path)
         return [*names, record.name]
 
     def save(self, path: Path) -> None:
-        """Save atomically to the directory `path`, replacing an earlier save there.
-
-        This is for use outside a checkpoint, whose writer calls `write`.
-        """
+        """Save atomically to the directory `path`, replacing an earlier save there."""
         tmp = path.with_name(path.name + ".tmp")
         old = path.with_name(path.name + ".old")
         for leftover in (tmp, old):
@@ -283,13 +447,7 @@ class Table:
     def load(
         cls, path: Path, cfg: TableConfig, active_memory: MemoryCounter, *, reads: bool = False
     ) -> "Table":
-        """The table `write` wrote to `path`, checked against `cfg`; no zero table is built first.
-
-        With `reads` (a training resume) the saved read counts are restored and tracked on; a
-        table saved without them tracks none rather than a partial count, and
-        `akeratos/train/reads.py` rebuilds them. A shard file that is missing or not its
-        shard's, or with `reads` a bad `READS` file, raises `ConfigError`.
-        """
+        """The table `write` wrote to `path`, checked against `cfg`; no zero table is built first."""
         record = path / "table.json"
         if not record.exists():
             raise ConfigError(f"{path} holds no table.json")

@@ -195,3 +195,42 @@ def test_tokens_and_steps_count_optimiser_steps_under_accum(tmp_path, capsys):
     assert [x["step"] for x in lines] == [0, 1, 2]
     assert lines[-1]["tokens"] == 3 * K * B * T
     assert "stopped at step 3 of 10" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_bf16_accum_cached_cast_matches_uncached(tmp_path, compile):
+    """Caching non-embedding BF16 weights per step matches per-micro-batch casts bit-for-bit."""
+    micro = micro_batches(2 * K, mask_from=T // 2)
+    tpu = K * B * T
+    o = OptimConfig(lr_peak=3e-3, tokens=4 * tpu, tokens_per_update=tpu, decay_ind=0.0)
+    r = RecipeConfig(warmup=1, param_kind="sp")
+    a = Run(
+        TINY,
+        o,
+        r,
+        Listed(micro),
+        tmp_path / "a",
+        compute_dtype="bfloat16",
+        compile=compile,
+        accum=K,
+        clock=FakeClock(),
+    )
+    b = Run(
+        TINY,
+        o,
+        r,
+        Listed(micro),
+        tmp_path / "b",
+        compute_dtype="bfloat16",
+        compile=compile,
+        accum=K,
+        clock=FakeClock(),
+    )
+    b.stepper._cast_keys = frozenset()
+    assert a.stepper._cast_keys
+    for _ in range(2):
+        la, lb = a.step(), b.step()
+        assert la["loss"] == lb["loss"]
+        assert la["grad_norm"] == lb["grad_norm"]
+    for k, v in a.stepper.params.items():
+        assert np.array_equal(np.array(v), np.array(b.stepper.params[k]))

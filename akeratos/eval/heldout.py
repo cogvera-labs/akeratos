@@ -33,10 +33,10 @@ from numpy.typing import NDArray
 from akeratos import ckpt, export
 from akeratos.configs import MASKED_IDS, ModelConfig, from_keys
 from akeratos.data.packer import RESERVED, SEP_ID, segment_ids
-from akeratos.data.store import U16, U64, Split
+from akeratos.data.store import BYTE_LENGTHS, U64, Split, token_bytes
 from akeratos.errors import AkeratosError, ConfigError, DataMismatchError
 from akeratos.eval.heldout_flags import DESCRIPTION, add_flags
-from akeratos.model import Params, head_logits, hidden, masked_id_mask, table_term
+from akeratos.model import EMBED, Params, head_logits, hidden, kind_of, masked_id_mask, table_term
 from akeratos.table.config import TableConfig
 from akeratos.table.table import Table
 
@@ -46,27 +46,6 @@ DTYPES = {"bfloat16": mx.bfloat16, "float32": mx.float32}
 TABLE_DIR = "table"  # a checkpoint's table subdirectory
 RECORDS = ("documents.npy", "targets.npy")  # what --records writes
 Term = Callable[[NDArray[np.int64]], mx.array]
-
-
-def token_bytes(store: Path, vocab: int) -> NDArray[np.int64]:
-    """Each id's raw byte length from `<store>/token_bytes.u16`, 0 for ids 0-16, checked.
-
-    A wrong file is refused rather than left to skew bits per byte.
-    """
-    path = store / "token_bytes.u16"
-    if not path.is_file():
-        raise DataMismatchError(f"{path}: missing")
-    raw = path.read_bytes()
-    tb = np.frombuffer(raw, dtype=U16)
-    if len(tb) != vocab or tb[: RESERVED[1] + 1].any():
-        msg = f"{path}: {len(tb)} entries for a vocabulary of {vocab}, or bytes on ids 0-16"
-        raise DataMismatchError(msg)
-    root = store / "manifest.json"
-    if root.exists():
-        want = json.loads(root.read_text()).get("outputs", {}).get("token_bytes_sha256")
-        if want is not None and want != hashlib.sha256(raw).hexdigest():
-            raise DataMismatchError(f"{path}: SHA-256 differs from the root manifest's")
-    return tb.astype(np.int64)
 
 
 def _sidecars(split: Split, n_docs: int) -> NDArray[np.uint64]:
@@ -118,7 +97,9 @@ class HeldOut:
     ) -> None:
         self.T = T
         sp = Split(Path(split), vocab=vocab)
-        tb = token_bytes(sp.path.parent, sp.vocab)
+        # A store's splits share its root's token bytes; a split cut outside a store holds its own.
+        own = (sp.path / BYTE_LENGTHS).is_file()
+        tb = token_bytes(sp.path if own else sp.path.parent, sp.vocab)
         n_docs = len(sp.lengths)
         nbytes = _sidecars(sp, n_docs)
         rows: list[list[NDArray[np.int64]]] = []
@@ -192,6 +173,20 @@ class HeldOut:
         return doc, ((np.arange(self.targets) - first) // self.T).astype(np.int32)
 
 
+def precast_eval_params(params: Params, dtype: mx.Dtype) -> Params:
+    """Pre-cast non-embedding dense weights once to `dtype` on GPU."""
+    if dtype == mx.float32 or mx.default_device() != mx.gpu:
+        return params
+    return {
+        k: (
+            v
+            if (k == EMBED or kind_of(k) == "value_embed" or v.dtype == dtype)
+            else v.astype(dtype)
+        )
+        for k, v in params.items()
+    }
+
+
 def row_nats(
     params: Params,
     cfg: ModelConfig,
@@ -200,20 +195,13 @@ def row_nats(
     dtype: mx.Dtype = mx.float32,
     term: Term | None = None,
 ) -> NDArray[np.float64]:
-    """Nats [B, T] of every target of the rows ids, targets [B, T] (float64).
-
-    `term(ids)` gives the table term t [B, T, d]; None scores without it, which equals every
-    tl = 0.
-    """
+    """Nats [B, T] of every target of the rows ids, targets [B, T] (float64)."""
     x = mx.array(ids.astype(np.int32))
     seg = mx.array(segment_ids(ids.astype(np.int32)))
     h = hidden(params, cfg, x, seg, dtype, None if term is None else term(ids))
     z = head_logits(params, cfg, h, masked_id_mask(cfg))
     y = mx.array(targets.astype(np.int32))
-    # By hand over the head's FP32 logits, since `eval` imports nothing from `train`
-    # (docs/architecture.md); a unit test holds this equal to `akeratos/train/loop.py`'s
-    # `token_ce`.
-    n = mx.logsumexp(z, axis=-1) - mx.take_along_axis(z, y[..., None], axis=-1)[..., 0]
+    n = mx.fast.cross_entropy(mx.contiguous(z), y)
     return np.array(n).astype(np.float64)
 
 
@@ -226,15 +214,48 @@ def score(
     term: Term | None = None,
 ) -> NDArray[np.float64]:
     """Per-target nats [held.targets] in reading order (float64), as `row_nats` gives them."""
-    nats = [row_nats(params, cfg, ids, tg, dtype, term)[m > 0] for ids, tg, m in held.batches(B)]
-    return np.concatenate(nats)
+    if mx.default_device() != mx.gpu:
+        nats = [
+            row_nats(params, cfg, ids, tg, dtype, term)[m > 0] for ids, tg, m in held.batches(B)
+        ]
+        return np.concatenate(nats)
+
+    p_fast = precast_eval_params(params, dtype)
+    masked = masked_id_mask(cfg)
+    compiled: dict[tuple[int, int, bool], Callable[..., mx.array]] = {}
+
+    def batch_fn(b_sz: int, t_sz: int, with_term: bool) -> Callable[..., mx.array]:
+        key = (b_sz, t_sz, with_term)
+        if key not in compiled:
+
+            def run_plain(p: Params, x: mx.array, seg: mx.array, y: mx.array) -> mx.array:
+                z = head_logits(p, cfg, hidden(p, cfg, x, seg, dtype), masked)
+                return mx.fast.cross_entropy(mx.contiguous(z), y)
+
+            def run_term(
+                p: Params, x: mx.array, seg: mx.array, y: mx.array, tm: mx.array
+            ) -> mx.array:
+                z = head_logits(p, cfg, hidden(p, cfg, x, seg, dtype, tm), masked)
+                return mx.fast.cross_entropy(mx.contiguous(z), y)
+
+            compiled[key] = mx.compile(run_term) if with_term else mx.compile(run_plain)
+        return compiled[key]
+
+    out: list[NDArray[np.float64]] = []
+    for ids, tg, m in held.batches(B):
+        x32 = ids.astype(np.int32)
+        x, seg, y = mx.array(x32), mx.array(segment_ids(x32)), mx.array(tg.astype(np.int32))
+        fn = batch_fn(ids.shape[0], ids.shape[1], term is not None)
+        n = fn(p_fast, x, seg, y) if term is None else fn(p_fast, x, seg, y, term(ids))
+        out.append(np.array(n).astype(np.float64)[m > 0])
+    return np.concatenate(out)
 
 
 def table_term_of(table: Table, d: int, dtype: mx.Dtype) -> Term:
     """The table term t [B, T, d] of input ids [B, T]: keys, working set, term, as in training."""
 
     def term(ids: NDArray[np.int64]) -> mx.array:
-        ws = table.gather(table.keys(ids))
+        ws = table.gather(table.keys(ids, trusted=True), evaluated=False)
         return table_term(ws.W, ws.idx, d, dtype)
 
     return term
@@ -345,7 +366,7 @@ def make_parent_dirs(*paths: Path | None) -> None:
             raise ConfigError(f"{p} is a folder, not a file")
 
 
-def _base_mask(cfg: ModelConfig) -> ModelConfig:
+def base_mask(cfg: ModelConfig) -> ModelConfig:
     """`cfg` with the reserved ids 1-16 added to its masked ids, as pretraining masks them.
 
     A fine-tune that unmasked ids 1 and 2 is then scored over the same softmax as its base model.
@@ -386,7 +407,7 @@ def _readout(a: argparse.Namespace) -> dict[str, Any]:
         except OSError as e:  # a file, or a place this process cannot write
             raise ConfigError(f"{a.records}: {e}; pass another --records") from e
     o = open_ckpt(a.ckpt, a.table, a.compute_dtype)
-    cfg = _base_mask(o.cfg) if a.mask == "base" else o.cfg
+    cfg = base_mask(o.cfg) if a.mask == "base" else o.cfg
     dtype, table, term, weights = o.dtype, o.table, o.term, o.weights
     tokens = None if a.tokens is None else int(a.tokens)
     held = HeldOut(a.data, a.seq_len, tokens, cfg.doc_mask, vocab=cfg.vocab_size)
@@ -394,8 +415,18 @@ def _readout(a: argparse.Namespace) -> dict[str, Any]:
     rec |= {"data": str(a.data), "seq_len": a.seq_len}
     rec |= {"docs": held.docs, "targets": held.targets, "bytes": held.bytes}
     scored: dict[str, NDArray[np.float64]] = {}
-    # With the table on, each set of weights is scored again without its table term (`table_off`:
-    # no table term at any layer).
+    if table is not None and len(weights) > 1:
+        tbl = table
+        pre_keys = [tbl.keys(ids, trusted=True) for ids, _, _ in held.batches(a.rows)]
+        idx_ref = [0]
+
+        def shared_term(_ids: NDArray[np.int64]) -> mx.array:
+            k = pre_keys[idx_ref[0] % len(pre_keys)]
+            idx_ref[0] += 1
+            ws = tbl.gather(k, evaluated=False)
+            return table_term(ws.W, ws.idx, cfg.d_model, dtype)
+
+        term = shared_term
     for name, p in weights.items():
         nats = scored[name] = score(p, cfg, held, a.rows, dtype, term)
         rec[name] = {"bpb": held.bpb(nats), "nats_per_target": float(nats.mean(dtype=np.float64))}

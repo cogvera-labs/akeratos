@@ -249,6 +249,57 @@ def test_a_fused_checkpoint_is_scored_on_the_banded_path(
     assert recs[0] == recs[1]  # same bits: the fused path is never used to score
 
 
+def test_mask_base_scores_a_fine_tune_as_its_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Stage 1 unmasks ids 1 and 2; --mask base scores its weights over the base head's softmax."""
+    store, s = write_store(tmp_path / "store"), write_set(tmp_path / "evals", items_for(2))
+    recs: dict[str, dict[str, object]] = {}
+    tuned = replace(TINY, masked_ids=tuple(range(3, 17)))
+    for name, cfg, flags in (
+        ("base", TINY, []),
+        ("own", tuned, []),
+        ("masked", tuned, ["--mask", "base"]),
+    ):
+        save(tmp_path / name, cfg, ema=False)
+        args = ["--ckpt", str(tmp_path / name), "--set", str(s), "--store", str(store)]
+        assert mc.main([*args, "--seq-len", str(T), *flags]) == 0
+        recs[name] = json.loads(capsys.readouterr().out)
+    assert recs["masked"].pop("mask") == "base"
+    assert "mask" not in recs["own"]
+    assert recs["masked"]["raw"] == recs["base"]["raw"]
+    assert recs["own"]["raw"] != recs["base"]["raw"]
+
+
+def test_decontam_takes_the_stores_folder_and_others(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, s = write_store(tmp_path / "store"), write_set(tmp_path / "evals", items_for(4))
+    save(tmp_path / "run", TINY, ema=False)
+    _, tok = mc.encoder(store)
+    sha = hashlib.sha256((s / "piqa.jsonl").read_bytes()).hexdigest()
+
+    def folder(name: str, drop: list[str], fingerprint: str | None) -> str:
+        report = {"complete": True, "tokenizer_sha256": tok, "store": {"fingerprint": fingerprint}}
+        d = {"schema": tasks.DECONTAM_SCHEMA, "task_sha256": sha, "drop": drop, "report": report}
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "piqa.decontam.json").write_text(json.dumps(d))
+        return str(tmp_path / name)
+
+    own, mix = folder("own", ["0"], None), folder("mix", ["0", "2"], "c0ffee")
+    args = ["--ckpt", str(tmp_path / "run"), "--set", str(s), "--store", str(store)]
+    args += ["--seq-len", str(T), "--tasks", "piqa", "--decontam"]
+    assert mc.main([*args, own]) == 0
+    one = json.loads(capsys.readouterr().out)
+    assert (one["raw"]["piqa"]["n"], one["decontam"]["dir"]) == (3, own)
+    assert mc.main([*args, own, mix]) == 0
+    two = json.loads(capsys.readouterr().out)
+    assert two["raw"]["piqa"]["n"] == 2
+    assert two["decontam"]["piqa"] == {"dropped": 2, "kept": 2}
+    assert [f["piqa"]["dropped"] for f in two["decontam"]["folders"]] == [1, 2]
+    assert mc.main([*args, mix, own]) == mc.EXIT_DATA  # the first folder must be the store's
+
+
 def test_entry_point_refusals(tmp_path: Path) -> None:
     store, s = write_store(tmp_path / "store"), write_set(tmp_path / "evals", items_for(2))
     save(tmp_path / "run", TINY, ema=False)

@@ -1,6 +1,6 @@
 """Zero-shot multiple-choice scores over a saved checkpoint, on Akeratos's own forward pass.
 
-The five tasks, their strings, the token split and the metrics come from
+The tasks, their strings, the token split and the metrics come from
 `akeratos/eval/tasks.py`, which the peer baselines share, so both score the same items. The
 eval set is prepared by `scripts/data/prepare_evals.py`; nothing here downloads. The text is
 encoded with the tokenizer the data store was encoded with.
@@ -35,8 +35,10 @@ from akeratos.eval.heldout import (
     EXIT_CONFIG,
     EXIT_DATA,
     Term,
+    base_mask,
     load_table,
     make_parent_dirs,
+    precast_eval_params,
     scoring_config,
     table_term_of,
 )
@@ -105,6 +107,145 @@ def requests_of(
     return out
 
 
+def _score_single_contexts(
+    p_fast: Params,
+    cfg: ModelConfig,
+    oracle: ModelConfig,
+    masked: mx.array,
+    groups: list[tuple[tuple[int, ...], list[tuple[int, int]]]],
+    B: int,
+    dtype: mx.Dtype,
+    term: Term | None,
+    out: list[Scored | None],
+) -> None:
+    """Score deduplicated `n == 1` contexts once each, reading only the final token's logits."""
+    on_gpu = mx.default_device() == mx.gpu
+    compiled: dict[
+        tuple[int, int, str, bool], Callable[..., tuple[mx.array, mx.array, mx.array]]
+    ] = {}
+
+    def step_fn(
+        b_sz: int, p_len: int, run_cfg: ModelConfig, with_term: bool
+    ) -> Callable[..., tuple[mx.array, mx.array, mx.array]]:
+        key = (b_sz, p_len, run_cfg.attn_path, with_term)
+        if key not in compiled:
+
+            def plain(
+                p: Params, x: mx.array, seg: mx.array, last_idx: mx.array
+            ) -> tuple[mx.array, mx.array, mx.array]:
+                h = hidden(p, run_cfg, x, seg, dtype)
+                h_last = mx.take_along_axis(h, last_idx[:, None, None], axis=1)
+                z = head_logits(p, run_cfg, h_last, masked)[:, 0, :]
+                return z, mx.logsumexp(z, axis=-1), mx.argmax(z, axis=-1)
+
+            def with_tm(
+                p: Params, x: mx.array, seg: mx.array, last_idx: mx.array, tm: mx.array
+            ) -> tuple[mx.array, mx.array, mx.array]:
+                h = hidden(p, run_cfg, x, seg, dtype, tm)
+                h_last = mx.take_along_axis(h, last_idx[:, None, None], axis=1)
+                z = head_logits(p, run_cfg, h_last, masked)[:, 0, :]
+                return z, mx.logsumexp(z, axis=-1), mx.argmax(z, axis=-1)
+
+            if with_term:
+                compiled[key] = mx.compile(with_tm) if on_gpu else with_tm
+            else:
+                compiled[key] = mx.compile(plain) if on_gpu else plain
+        return compiled[key]
+
+    order = sorted(range(len(groups)), key=lambda i: -len(groups[i][0]))
+    for a in range(0, len(order), B):
+        rows = order[a : a + B]
+        b_sz = len(rows)
+        L = max(len(groups[i][0]) for i in rows)
+        P = -(-L // PAD_TO) * PAD_TO
+        x_np = np.zeros((b_sz, P), np.int64)
+        last_np = np.zeros((b_sz,), np.int32)
+        for r, i in enumerate(rows):
+            ctx = groups[i][0]
+            x_np[r, : len(ctx)] = ctx
+            last_np[r] = len(ctx) - 1
+        run = oracle if cfg.window is not None and P % cfg.window else cfg
+        x32 = x_np.astype(np.int32)
+        x, seg, last_idx = mx.array(x32), mx.array(segment_ids(x32)), mx.array(last_np)
+        fn = step_fn(b_sz, P, run, term is not None)
+        z, lse, top = (
+            fn(p_fast, x, seg, last_idx)
+            if term is None
+            else fn(p_fast, x, seg, last_idx, term(x_np))
+        )
+        z_np = np.array(z).astype(np.float64)
+        lse_np = np.array(lse).astype(np.float64)
+        top_np = np.array(top).astype(np.int64)
+        for r, i in enumerate(rows):
+            for orig_idx, target_y in groups[i][1]:
+                out[orig_idx] = (
+                    float(z_np[r, target_y] - lse_np[r]),
+                    bool(top_np[r] == target_y),
+                )
+
+
+def _score_multi_sequences(
+    p_fast: Params,
+    cfg: ModelConfig,
+    oracle: ModelConfig,
+    masked: mx.array,
+    seqs: Sequence[tuple[Sequence[int], int]],
+    indices: list[int],
+    B: int,
+    dtype: mx.Dtype,
+    term: Term | None,
+    out: list[Scored | None],
+) -> None:
+    """Score multi-token (`n > 1`) continuations with fused cross-entropy."""
+    on_gpu = mx.default_device() == mx.gpu
+    compiled: dict[tuple[int, int, str, bool], Callable[..., tuple[mx.array, mx.array]]] = {}
+
+    def step_fn(
+        b_sz: int, p_len: int, run_cfg: ModelConfig, with_term: bool
+    ) -> Callable[..., tuple[mx.array, mx.array]]:
+        key = (b_sz, p_len, run_cfg.attn_path, with_term)
+        if key not in compiled:
+
+            def plain(
+                p: Params, x: mx.array, seg: mx.array, y: mx.array
+            ) -> tuple[mx.array, mx.array]:
+                z = head_logits(p, run_cfg, hidden(p, run_cfg, x, seg, dtype), masked)
+                return -mx.fast.cross_entropy(mx.contiguous(z), y), mx.argmax(z, axis=-1) == y
+
+            def with_tm(
+                p: Params, x: mx.array, seg: mx.array, y: mx.array, tm: mx.array
+            ) -> tuple[mx.array, mx.array]:
+                z = head_logits(p, run_cfg, hidden(p, run_cfg, x, seg, dtype, tm), masked)
+                return -mx.fast.cross_entropy(mx.contiguous(z), y), mx.argmax(z, axis=-1) == y
+
+            if with_term:
+                compiled[key] = mx.compile(with_tm) if on_gpu else with_tm
+            else:
+                compiled[key] = mx.compile(plain) if on_gpu else plain
+        return compiled[key]
+
+    order = sorted(indices, key=lambda i: -len(seqs[i][0]))
+    for a in range(0, len(order), B):
+        rows = order[a : a + B]
+        b_sz = len(rows)
+        L = max(len(seqs[i][0]) - 1 for i in rows)
+        P = -(-L // PAD_TO) * PAD_TO
+        ids = np.zeros((b_sz, P + 1), np.int64)
+        for r, i in enumerate(rows):
+            ids[r, : len(seqs[i][0])] = seqs[i][0]
+        x_np, tg_np = ids[:, :-1], ids[:, 1:]
+        run = oracle if cfg.window is not None and P % cfg.window else cfg
+        x32 = x_np.astype(np.int32)
+        x, seg, y = mx.array(x32), mx.array(segment_ids(x32)), mx.array(tg_np.astype(np.int32))
+        fn = step_fn(b_sz, P, run, term is not None)
+        logp, hit = fn(p_fast, x, seg, y) if term is None else fn(p_fast, x, seg, y, term(x_np))
+        lp, ok = np.array(logp).astype(np.float64), np.array(hit).astype(np.bool_)
+        for r, i in enumerate(rows):
+            end = len(seqs[i][0]) - 1
+            s = slice(end - seqs[i][1], end)
+            out[i] = (float(lp[r, s].sum()), bool(ok[r, s].all()))
+
+
 def loglikelihoods(
     params: Params,
     cfg: ModelConfig,
@@ -113,48 +254,27 @@ def loglikelihoods(
     dtype: mx.Dtype = mx.float32,
     term: Term | None = None,
 ) -> list[Scored]:
-    """(Σ log p, greedy) of each sequence's last n targets, in the order given.
-
-    A sequence is greedy when every one of those targets is the logits' argmax. The logits are the
-    head's FP32 ones with ids 1-16 masked, and log p = z[y] - logsumexp(z), as the held-out readout
-    scores, so `eval` imports nothing from `train`. Sequences run in batches of `B`, longest
-    first, padded with zeros to a multiple of `PAD_TO`. The padding sits after each sequence's last
-    token and opens segments of its own, so it changes no scored position.
-    """
+    """(Σ log p, greedy) of each sequence's last n targets, in the order given."""
+    if not seqs:
+        return []
     masked = masked_id_mask(cfg)
     oracle = replace(cfg, attn_path="masked")
+    p_fast = precast_eval_params(params, dtype)
     out: list[Scored | None] = [None] * len(seqs)
-    order = sorted(range(len(seqs)), key=lambda i: -len(seqs[i][0]))
-    for a in range(0, len(order), B):
-        rows = order[a : a + B]
-        L = max(len(seqs[i][0]) - 1 for i in rows)
-        P = -(-L // PAD_TO) * PAD_TO
-        ids = np.zeros((B, P + 1), np.int64)
-        for r, i in enumerate(rows):
-            ids[r, : len(seqs[i][0])] = seqs[i][0]
-        x, tg = ids[:, :-1], ids[:, 1:]
-        # A padded length that is not a multiple of the window runs on the full-mask path
-        # (`attn.path` masked), which has the banded path's semantics at any length.
-        run = oracle if cfg.window is not None and P % cfg.window else cfg
-        h = hidden(
-            params,
-            run,
-            mx.array(x.astype(np.int32)),
-            mx.array(segment_ids(x.astype(np.int32))),
-            dtype,
-            # The gather sees the padding too; padding opens its own segments, so no scored
-            # position reads it, and the table is never written here.
-            None if term is None else term(x),
+    by_ctx: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+    multi: list[int] = []
+    for i, (ids, n) in enumerate(seqs):
+        if n == 1:
+            ctx = tuple(int(tok) for tok in ids[:-1])
+            by_ctx.setdefault(ctx, []).append((i, int(ids[-1])))
+        else:
+            multi.append(i)
+    if by_ctx:
+        _score_single_contexts(
+            p_fast, cfg, oracle, masked, list(by_ctx.items()), B, dtype, term, out
         )
-        z = head_logits(params, run, h, masked)
-        y = mx.array(tg.astype(np.int32))
-        logp = mx.take_along_axis(z, y[..., None], axis=-1)[..., 0] - mx.logsumexp(z, axis=-1)
-        hit = mx.argmax(z, axis=-1) == y
-        lp, ok = np.array(logp).astype(np.float64), np.array(hit).astype(np.bool_)
-        for r, i in enumerate(rows):
-            end = len(seqs[i][0]) - 1
-            s = slice(end - seqs[i][1], end)
-            out[i] = (float(lp[r, s].sum()), bool(ok[r, s].all()))
+    if multi:
+        _score_multi_sequences(p_fast, cfg, oracle, masked, seqs, multi, B, dtype, term, out)
     return [o for o in out if o is not None]
 
 
@@ -197,13 +317,20 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--seq-len", type=int, default=2048, help="the most tokens of context (T)")
     p.add_argument("--rows", type=int, default=8, help="sequences per forward pass (B)")
     p.add_argument(
-        "--decontam", type=Path, default=None, help="leave out what <task>.decontam.json drop"
+        "--decontam",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="leave out what <task>.decontam.json drop, in the store's folder and any others",
     )
     p.add_argument("--limit", type=int, default=None, help="score the first N items of each task")
     p.add_argument(
         "--compute-dtype", choices=tuple(DTYPES), default=None, help="default: the run's"
     )
     p.add_argument("--table", choices=("on", "off"), default="on", help="off: no table term")
+    p.add_argument(
+        "--mask", choices=("own", "base"), default="own", help="base: also mask ids 1-16"
+    )
     p.add_argument("--out", type=Path, default=None, help="also write the record here")
     p.add_argument("--samples", type=Path, default=None, help="write per-item results (JSONL)")
     return p
@@ -216,6 +343,7 @@ def _set_items(
 
     `--decontam` leaves items out before `--limit` cuts each task to its first N. The record holds
     both, so a record made with `--limit`, or without `--decontam`, cannot back a published score.
+    With several `--decontam` folders, the first is the store's scan and the union is left out.
     """
     manifest, items = tasks.read_set(a.set, a.tasks)
     decontam = None
@@ -236,6 +364,7 @@ def _readout(a: argparse.Namespace) -> tuple[dict[str, Any], list[dict[str, Any]
     c = export.checkpoint(a.ckpt)
     config = c.state["config"]
     cfg = scoring_config(from_keys(config["model"]))
+    cfg = base_mask(cfg) if a.mask == "base" else cfg
     encode, tok_sha = encoder(a.store)
     manifest, items, decontam = _set_items(a, tok_sha)
     reqs = {t: requests_of(its, encode, a.seq_len, cfg.vocab_size) for t, its in items.items()}
@@ -251,6 +380,8 @@ def _readout(a: argparse.Namespace) -> tuple[dict[str, Any], list[dict[str, Any]
     rec |= {"table": "off" if table is None else "on", "shots": 0, "prefix": [SEP_ID]}
     if table is not None:
         rec["table_event"] = table.event
+    if a.mask == "base":
+        rec["mask"] = "base"
     samples: list[dict[str, Any]] = []
     runs = [("table" if table is not None else "off", term)] + (
         [("table_off", None)] if table else []

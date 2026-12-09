@@ -4,8 +4,10 @@ Its first two arguments are SCRIPT and a WORLD JSON file. It loads SCRIPT
 (`scripts/data/prepare_evals.py`) in a fresh process, as the script is started on the Mac,
 replaces its Hub client with `FakeHub` over WORLD, and calls its `main` with the remaining
 arguments. WORLD maps each repository to `info` (revision -> the dict `HubClient.info` in
-`scripts/data/prepare_store.py` returns), `tree` (the recursive listing) and `files`
+`scripts/data/prepare_store.py` returns), `tree` (the recursive listing; an optional `trees` maps a
+revision to its own listing) and `files`
 (repository path -> the local file served for it). Every call is appended to WORLD's `log` file.
+WORLD's optional `constants` replaces the script's module constants of those names.
 """
 
 from __future__ import annotations
@@ -50,7 +52,8 @@ class FakeHub:
         recursive: bool = False,
     ) -> list[dict[str, Any]]:
         self._note("tree", repo_id, revision)
-        return [dict(e) for e in self._repo(repo_id)["tree"]]
+        r = self._repo(repo_id)
+        return [dict(e) for e in r.get("trees", {}).get(revision, r["tree"])]
 
     def download(
         self,
@@ -80,6 +83,8 @@ def main() -> int:
     prep = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prep)
     prep.__dict__["make_hub"] = lambda: FakeHub(world, prep)
+    # a test's smaller sizes, such as a token target
+    prep.__dict__.update(world.get("constants", {}))
     return int(prep.main(sys.argv[3:]))
 
 

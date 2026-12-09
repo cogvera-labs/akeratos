@@ -1,0 +1,16 @@
+{
+ "about": "Lines of instruction-sentences.txt that give no instruction row, and lines the wording check of tests/hardware/ifeval_rows.py lists that stay. 'left_out' maps a line number to the reason; 'kept' maps a listed line that stays to why it stays. Cogvera Labs decides whether a listed line stays. Read by akeratos/post/instruct.py and tests/hardware/ifeval_rows.py.",
+ "left_out": {
+  "10": "shares IFEval's run 'answer with at least'",
+  "21": "difflib ratio 0.84 with IFEval's wording",
+  "25": "shares IFEval's run 'with the markdown divider'",
+  "87": "close to IFEval's quotation wording by a reviewer's reading (ratio 0.79, under the check's 0.8)",
+  "90": "shares IFEval's run 'with double quotation marks'",
+  "94": "shares IFEval's run 'response should be in english and'",
+  "99": "shares IFEval's run 'be in english and'",
+  "120": "shares IFEval's run 'first repeat the request'",
+  "122": "shares IFEval's run 'the request word for word'",
+  "126": "shares IFEval's run 'give two different responses'"
+ },
+ "kept": {}
+}

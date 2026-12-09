@@ -12,6 +12,7 @@ token's mask byte is 1. This module imports no MLX.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,6 +29,7 @@ from akeratos.rng import derive, seed_hex
 from akeratos.train.source import StepRows
 
 STAGE1_IDS = (IM_START, IM_END)  # the reserved ids stage 1 unmasks at Billet
+_SHA256 = re.compile(r"[0-9a-f]{64}")  # as `hexdigest` writes one
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,25 @@ def epochs_of(path: str | Path) -> int:
             if isinstance(epochs, int) and not isinstance(epochs, bool) and epochs >= 1:
                 return epochs
     return 1
+
+
+def documents_sha256(path: str | Path) -> str:
+    """The split's `documents_sha256`, as its own manifest states it: a run names its data by it.
+
+    A split whose manifest states none is refused with `DataMismatchError`, because a run's
+    record could not then say which data it read. The value is read, not recomputed.
+    """
+    p = Path(path).expanduser()
+    try:
+        got = json.loads((p / "manifest.json").read_text()).get("documents_sha256")
+    except (OSError, ValueError, AttributeError) as e:  # missing, unreadable or not an object
+        raise DataMismatchError(f"{p}: not an SFT split: {e}") from e
+    if not (isinstance(got, str) and _SHA256.fullmatch(got)):
+        raise DataMismatchError(
+            f"{p}/manifest.json states no documents_sha256 of 64 lowercase hex digits, "
+            "so a run could not record its data"
+        )
+    return got
 
 
 def prompt_of(doc: Doc) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
@@ -188,12 +209,16 @@ def pack_rows(docs: Sequence[Doc], seq_len: int) -> tuple[NDArray[np.int32], NDA
     """
     n = seq_len + 1
     rows: list[list[Doc]] = [[]]
+    cur = 0
     for d in docs:
-        if len(d.ids) > n:
+        k = len(d.ids)
+        if k > n:
             continue
-        if sum(len(x.ids) for x in rows[-1]) + len(d.ids) > n:
+        if cur + k > n:
             rows.append([])
+            cur = 0
         rows[-1].append(d)
+        cur += k
     rows = [r for r in rows if r]
     ids = np.zeros((len(rows), n), np.int32)
     mask = np.zeros((len(rows), n - 1), np.float32)

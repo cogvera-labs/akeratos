@@ -17,9 +17,9 @@ import json
 import logging
 import math
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TextIO, cast
 
 import mlx.core as mx
 import numpy as np
@@ -60,9 +60,13 @@ MIN_SPIKE_WINDOW = 20
 STALL_S = 60.0
 
 
-def batch_hash(ids: NDArray[np.int32]) -> str:
+def batch_hash(ids: NDArray[np.int32] | Sequence[NDArray[np.int32]]) -> str:
     """An 8-byte BLAKE2b of the batch's ids, so two runs can be compared batch by batch."""
-    return hashlib.blake2b(np.ascontiguousarray(ids).tobytes(), digest_size=8).hexdigest()
+    h = hashlib.blake2b(digest_size=8)
+    parts: Sequence[NDArray[np.int32]] = (ids,) if isinstance(ids, np.ndarray) else ids
+    for part in parts:
+        h.update(memoryview(np.ascontiguousarray(part)))
+    return h.hexdigest()
 
 
 class StallClock:
@@ -94,6 +98,15 @@ class Log:
         self.spike_sigma = spike_sigma
         self.losses: deque[float] = deque(maxlen=window)
         self.skipped = 0
+        self._fh: TextIO | None = None
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def _spike(self, loss: float) -> bool:
         if not math.isfinite(loss):
@@ -111,7 +124,7 @@ class Log:
         s: float,
         peaks: Mapping[str, float],
         tokens_per_update: int,
-        ids: NDArray[np.int32],
+        ids: NDArray[np.int32] | Sequence[NDArray[np.int32]],
         step_s: float,
         memory: Mapping[str, int] | None = None,
         stall: float | None = None,
@@ -142,8 +155,9 @@ class Log:
             "stall": stall,
             **({"table": dict(table)} if table is not None else {}),
         }
-        with self.path.open("a") as f:
-            f.write(json.dumps(rec) + "\n")
+        if self._fh is None:
+            self._fh = self.path.open("a", buffering=1, encoding="utf-8")
+        self._fh.write(json.dumps(rec) + "\n")
         return rec
 
     def state(self) -> dict[str, Any]:
@@ -158,6 +172,7 @@ class Log:
 
     def truncate(self, step: int) -> None:
         """Keep only the whole lines of steps before `step`, replacing the file atomically."""
+        self.close()
         if not self.path.exists():
             return
         keep: list[str] = []
@@ -207,7 +222,7 @@ def save_run(
         if TABLE in writers:
             raise ValueError(f"a {TABLE!r} writer beside the run's own table")
         state["table_event"] = run.table.event
-        writers[TABLE] = run.table.write
+        writers[TABLE] = run.write_table
     return save(
         run.out, st.step_no, arrays=arrays, state=state, dirs=writers, keep=keep, pin=keep_pinned
     )

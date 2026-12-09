@@ -7,8 +7,10 @@ shard only id 0 occurs, at each document's start, so no counted n-gram spans a d
 boundary. An item is overlapping when any of its n-grams occurs in a shard, and it is dropped
 whole. An SFT conversation is also checked against every eval item's n-grams.
 
-Each set gets one record, `<out>/<set>.decontam.json`, laid out as `records` says. This module
-imports NumPy, the standard library and `akeratos.data` only.
+Each set gets one record, `<out>/<set>.decontam.json`, laid out as `records` says. The items are
+tokenised once, for the base store; a mix component or the chat store is scanned with the same
+items when its own files record the same tokenizer, and its records name its own fingerprint. This
+module imports NumPy, the standard library and `akeratos.data` only.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from akeratos.errors import DataMismatchError
 
 N = 13
 ITEMS_SCHEMA = "metalforge.decontam-items/v1"
+SFT_STORE = "metalforge.sft-store/v1"  # the chat store's manifest schema
 SCHEMAS = {
     "sft": ("metalforge.sft-decontam/v1", "conversations_sha256"),
     "eval": ("metalforge.eval-decontam/v1", "task_sha256"),
@@ -211,13 +214,31 @@ def scan(idx: Index, split: Split, shards: int | None = None, chunk: int = CHUNK
     return out
 
 
+def store_identity(store: Path) -> tuple[str | None, str | None]:
+    """The fingerprint and tokenizer SHA-256 that a store's own files record; None where none does.
+
+    A data store and a mix component keep both in `fingerprint.json` (the tokenizer under
+    `inputs`); the chat store has no such file, and its `manifest.json` holds both.
+    """
+    fp, m = store / "fingerprint.json", store / "manifest.json"
+    try:
+        if fp.is_file():
+            d = json.loads(fp.read_text())
+            inputs: dict[str, Any] = d.get("inputs") or {}
+            return d["fingerprint"], inputs.get("tokenizer_sha256")
+        if m.is_file() and (d := json.loads(m.read_text())).get("schema") == SFT_STORE:
+            return d["fingerprint"], d["tokenizer"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise DataMismatchError(f"{store}: no readable fingerprint or tokenizer ({e!r})") from None
+    return None, None
+
+
 def store_meta(store: Path, split: Split, sc: Scan) -> dict[str, Any]:
     """The store as a record names it: path, fingerprint, split, shards scanned and sizes."""
-    fp = store / "fingerprint.json"
     names: list[str] = json.loads((split.path / "manifest.json").read_text())["shards"]
     return {
         "path": str(store),
-        "fingerprint": json.loads(fp.read_text())["fingerprint"] if fp.is_file() else None,
+        "fingerprint": store_identity(store)[0],
         "split": split.path.name,
         "shards": len(split.shards),
         "shards_scanned": names[: sc.shards],
@@ -377,8 +398,13 @@ def _item(line: object, vocab: int, where: str) -> tuple[str | int, list[NDArray
     return item_id, segs
 
 
-def read_items(path: Path, vocab: int, fingerprint: str | None) -> ItemSet:
-    """Read one items file, checking its header, its ids and that it names `fingerprint`.
+def read_items(
+    path: Path, vocab: int, fingerprint: str | None, tokenizer: str | None = None
+) -> ItemSet:
+    """Read one items file, checking its header, its ids and that it fits the scanned store.
+
+    It fits when its tokenizer is the store's `tokenizer` (the SHA-256 the store's files record);
+    for a store that records none, when it names the store's `fingerprint` (or that is None).
 
     An items file (`ITEMS_SCHEMA`, JSON Lines) holds one tokenised set, as
     `scripts/data/decontam_items.py` writes it with the store's tokenizer. Line 1 is the header:
@@ -399,7 +425,12 @@ def read_items(path: Path, vocab: int, fingerprint: str | None) -> ItemSet:
     if not lines:
         raise DataMismatchError(f"{path}: empty")
     h = _header(lines[0], path)
-    if fingerprint is not None and h.get("store_fingerprint") != fingerprint:
+    if tokenizer is not None and h["tokenizer_sha256"] != tokenizer:
+        msg = (
+            f"{path}: tokenised with tokenizer {h['tokenizer_sha256']}, the store with {tokenizer}"
+        )
+        raise DataMismatchError(msg)
+    if tokenizer is None and fingerprint is not None and h.get("store_fingerprint") != fingerprint:
         msg = f"{path}: tokenised for store {h.get('store_fingerprint')!r}, not {fingerprint!r}"
         raise DataMismatchError(msg)
     ids: list[str | int] = []
@@ -426,7 +457,12 @@ def _parser() -> argparse.ArgumentParser:
         prog="python -m akeratos.data.decontam",
         description="Token n-gram overlap of eval and SFT items with a store's train split.",
     )
-    p.add_argument("--store", type=Path, required=True, help="the data store (its train/ is read)")
+    p.add_argument(
+        "--store",
+        type=Path,
+        required=True,
+        help="the data store, a mix component or the chat store (its train/ is read)",
+    )
     p.add_argument("--items", type=Path, nargs="+", required=True, help="items files, one per set")
     p.add_argument("--out", type=Path, required=True, help="the folder for the records")
     p.add_argument("--n", type=int, default=N, help="n-gram length in tokens")
@@ -436,9 +472,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def _run(a: argparse.Namespace) -> dict[str, Any]:
     split = Split(a.store / "train")
-    fp = a.store / "fingerprint.json"
-    fingerprint = json.loads(fp.read_text())["fingerprint"] if fp.is_file() else None
-    sets = [read_items(p, split.vocab, fingerprint) for p in a.items]
+    fingerprint, tokenizer = store_identity(a.store)
+    if fingerprint is None:
+        raise DataMismatchError(f"{a.store}: records no fingerprint, so a record could not name it")
+    sets = [read_items(p, split.vocab, fingerprint, tokenizer) for p in a.items]
     if len({s.name for s in sets}) != len(sets):
         raise DataMismatchError("two items files name the same set")
     idx = build_index(sets, a.n)

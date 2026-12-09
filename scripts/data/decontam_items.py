@@ -66,10 +66,13 @@ def task_items(rows, where):
 
     A line is `{"task", "doc_id", "requests": [{"context", "continuation"}, ...], "gold"}`. The gold request's
     context and continuation are encoded as one string: the gold answer in its context, as the scorer sees it.
+    MMLU's string starts after its first blank line: the subject line before it opens every item of a subject, so
+    one copy of it in the training text would drop them all.
     """
     names = {r.get("task") for r in rows}
     if len(names) != 1 or not SET_NAME.fullmatch(str(next(iter(names)))):
         raise InputError(f"{where}: every line must name the same task, a file-name-safe name")
+    name = str(next(iter(names)))
     out = []
     for i, r in enumerate(rows, start=1):
         reqs, gold = r.get("requests"), r.get("gold")
@@ -81,8 +84,13 @@ def task_items(rows, where):
         req = reqs[gold]
         if not isinstance(req, dict) or not all(isinstance(req.get(k), str) for k in ("context", "continuation")):
             raise InputError(f"{where}:{i}: the gold request needs string context and continuation")
-        out.append((doc, [req["context"] + req["continuation"]]))
-    return str(next(iter(names))), out
+        text = req["context"] + req["continuation"]
+        if name == "mmlu_continuation":
+            _, sep, text = text.partition("\n\n")
+            if not sep:
+                raise InputError(f"{where}:{i}: an MMLU item without its subject line")
+        out.append((doc, [text]))
+    return name, out
 
 
 def write_items(out, name, kind, source, sha, tok, fingerprint, items):

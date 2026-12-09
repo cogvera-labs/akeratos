@@ -726,3 +726,103 @@ def test_a_cleared_accumulator_adds_nothing() -> None:
     g, plan = acc.take()
     assert g.shape == (0, 64)
     assert plan == ()
+
+
+def test_accumulator_single_and_deferred_multi_batch_paths() -> None:
+    """K = 1 uses zero-copy slice when contiguous; K = 4 defers union until take()."""
+    cfg = TableConfig(params=64 * 2000, width=64, fmt="F32", max_shard_elements=64 * 167)
+    t = Table(cfg, active)
+    ws0 = t.gather(t.keys(ref.batch(1)[0]))
+    g0 = mx.random.normal(ws0.W.shape, key=mx.random.key(0))
+    mx.eval(g0)
+
+    acc1 = Accumulator(cfg.row_width(), cfg.rows_per_shard())
+    acc1.add(g0, ws0)
+    assert acc1.rows() == ws0.touched()
+    g1, plan1 = acc1.take()
+    assert g1.shape == (ws0.touched(), 64)
+    assert len(plan1) == len(ws0.plan)
+    for p, q in zip(plan1, ws0.plan, strict=True):
+        assert p.shard == q.shard
+        assert p.offset == q.offset - 1
+        assert np.array_equal(p.local, q.local)
+    np.testing.assert_allclose(np.array(g1), np.array(g0)[1 : 1 + ws0.touched()], rtol=0, atol=0)
+
+    acc4 = Accumulator(cfg.row_width(), cfg.rows_per_shard())
+    dense = np.zeros((cfg.rows(), 64), np.float32)
+    for m in range(4):
+        ws = t.gather(t.keys(ref.batch(30 + m)[0]))
+        g = mx.random.normal(ws.W.shape, key=mx.random.key(30 + m))
+        mx.eval(g)
+        acc4.add(g, ws)
+        gn = np.array(g)
+        for p in ws.plan:
+            dense[p.shard * t.rps + p.local] += gn[p.offset : p.offset + len(p.local)]
+    touched = np.flatnonzero(np.abs(dense).sum(1))
+    assert acc4.rows() == len(touched)
+    g4, plan4 = acc4.take()
+    assert acc4.rows() == 0
+    got = np.zeros((cfg.rows(), 64), np.float32)
+    for p in plan4:
+        got[p.shard * t.rps + p.local] = np.array(g4)[p.offset : p.offset + len(p.local)]
+    np.testing.assert_allclose(got, dense, rtol=0, atol=1e-6)
+
+
+@pytest.mark.usefixtures("on_cpu")
+def test_write_back_many_batches_second_event_and_still_trips_leak_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Event 2+ batches all shard write-backs in one evaluate while guarding live aliases."""
+    t = Table(small(), active)
+    ws = t.gather(all_shard_rows(t, 11))
+    g = mx.random.normal(ws.W.shape, key=mx.random.key(11)) * 1e-3
+    mx.eval(g)
+    t.update(g, ws.plan, 0.2, 0.004, step=0)
+
+    calls = 0
+    inner = shards_module.evaluate
+
+    def counted(*args, **kw):
+        nonlocal calls
+        calls += 1
+        return inner(*args, **kw)
+
+    monkeypatch.setattr(shards_module, "evaluate", counted)
+    ws2 = t.gather(all_shard_rows(t, 12))
+    g2 = mx.random.normal(ws2.W.shape, key=mx.random.key(12)) * 1e-3
+    mx.eval(g2)
+    t.update(g2, ws2.plan, 0.2, 0.004, step=1)
+    assert calls == 1
+
+    monkeypatch.undo()
+    big = big_table()
+    g_big, ws_big = touch_all_shards(big)
+    big.update(g_big, ws_big.plan, 0.15, 0.00784, step=0)
+    g_big2, ws_big2 = touch_all_shards(big, k=2048)
+    hold = LEAKS["view"](big.store._shards[1])
+    with pytest.raises(ShardCopiedError, match="shards"):
+        big.update(g_big2, ws_big2.plan, 0.15, 0.00784, step=1)
+    del hold
+
+
+@pytest.mark.usefixtures("on_cpu")
+@pytest.mark.parametrize("fmt", ["F32", "F2", "F1"])
+def test_compiled_table_update_handles_varying_row_counts(fmt: str) -> None:
+    """Shapeless compiled update matches eager row updates across differing row counts."""
+    rng = np.random.default_rng(77)
+    cfg = TableConfig(params=64 * 300, width=64, fmt=fmt, max_shard_elements=64 * 100)
+    a, b = Table(cfg, active), Table(cfg, active)
+    for step, count in enumerate((10, 25, 15)):
+        rows = np.sort(rng.choice(cfg.rows(), size=count, replace=False))
+        plan, end = plan_for(a, rows)
+        g_rows = rng.normal(0, 1, (count, 64)).astype(np.float32)
+        gw = np.zeros((end, 64), np.float32)
+        gw[1:] = g_rows
+        a.update(mx.array(gw), plan, 0.05, 0.004, step=step)
+        event(b, rows, g_rows, rate=0.05, decay=0.004, step=step)
+        assert a.last_grad_sq == pytest.approx(float((g_rows**2).sum()), rel=1e-6)
+    if fmt == "F32":
+        np.testing.assert_allclose(read(a, "rows"), read(b, "rows"), rtol=0, atol=1e-6)
+        assert np.array_equal(read(a, "stamp"), read(b, "stamp"))
+    else:
+        assert bits(a) == bits(b)

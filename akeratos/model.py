@@ -18,14 +18,16 @@ Shape legend: B batch, T positions, d width, V vocabulary, k·h table rows read 
 U working-set rows.
 """
 
+import functools
 import hashlib
 import math
+from collections.abc import Callable
 
 import mlx.core as mx
 import numpy as np
 
 from akeratos.configs import ModelConfig
-from akeratos.flash import Bounds, attend, bounds
+from akeratos.flash import Bounds, attend, bounds_pair
 
 # Every matrix product is `x @ W.T` with no bias: the model never uses MLX's `nn.Linear`, which
 # has `bias=True`.
@@ -41,6 +43,7 @@ Params = dict[str, mx.array]
 #   3·sigmoid(0) = 1.5.
 # Shape legend: B batch, T positions, d width, kv key-value heads, hd head size.
 EMBED = "emb.embed.weight"  # the tied matrix's name; the head reads it too
+FUSE_PROJ_TOKENS = 64  # fuse Q/K/V and GLU up/gate projections when B * T >= threshold
 
 
 def table_term(W: mx.array, idx: mx.array, d: int, dtype: mx.Dtype) -> mx.array:
@@ -115,10 +118,17 @@ def forward(
 # Shape legend: B batch, T positions, d width.
 def _ffn(p: Params, pre: str, cfg: ModelConfig, x: mx.array) -> mx.array:
     """The feed-forward sublayer on its input x [B, T, d]; `pre` is "layers.i.ffn."."""
-    u = dense(x, p[pre + "up.weight"])
     if cfg.ffn_kind == "glu":
+        if x.shape[0] * x.shape[1] >= FUSE_PROJ_TOKENS:
+            dt = x.dtype
+            w_ug = mx.concatenate(
+                [p[pre + "up.weight"].astype(dt), p[pre + "gate.weight"].astype(dt)], axis=0
+            )
+            u, g = mx.split(x @ w_ug.T, 2, axis=-1)
+            return dense(gelu_tanh(g) * u, p[pre + "down.weight"])
+        u = dense(x, p[pre + "up.weight"])
         return dense(gelu_tanh(dense(x, p[pre + "gate.weight"])) * u, p[pre + "down.weight"])
-    return dense(relu2(u), p[pre + "down.weight"])
+    return dense(relu2(dense(x, p[pre + "up.weight"])), p[pre + "down.weight"])
 
 
 def block(
@@ -130,14 +140,20 @@ def block(
     ve_rows: mx.array | None,
 ) -> mx.array:
     """Layer i on the residual stream x [B, T, d], after the x0 and table terms are added."""
+    return sublayers(
+        p, cfg, i, x, lambda y: attention(p, f"layers.{i}.attn.", cfg, i, y, masks, ve_rows)
+    )
+
+
+def sublayers(
+    p: Params, cfg: ModelConfig, i: int, x: mx.array, attn: Callable[[mx.array], mx.array]
+) -> mx.array:
+    """Layer i on x [B, T, d] with `attn` as its attention sublayer, under the norm placement."""
     pre = f"layers.{i}."
     eps = cfg.rms_norm_eps
 
     def n(name: str, y: mx.array) -> mx.array:
         return rms_norm(y, p[f"{pre}{name}.weight"], eps)
-
-    def attn(y: mx.array) -> mx.array:
-        return attention(p, pre + "attn.", cfg, i, y, masks, ve_rows)
 
     def ffn(y: mx.array) -> mx.array:
         return _ffn(p, pre + "ffn.", cfg, y)
@@ -174,25 +190,13 @@ def attention(
     value-embedding rows, or None on a layer without them.
     """
     B, T, _ = a_in.shape
-    H, kv, hd, eps = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps
-    q = rms_norm(
-        mx.reshape(dense(a_in, p[pre + "q.weight"]), (B, T, H, hd)), p[pre + "q_norm.weight"], eps
-    )
-    k = rms_norm(
-        mx.reshape(dense(a_in, p[pre + "k.weight"]), (B, T, kv, hd)), p[pre + "k_norm.weight"], eps
-    )
-    v = rms_norm(mx.reshape(dense(a_in, p[pre + "v.weight"]), (B, T, kv, hd)), None, eps)
-    if ve_rows is not None:
-        gate = 3.0 * mx.sigmoid(dense(a_in[..., : cfg.ve_gate_width], p[pre + "ve_gate.weight"]))
-        v = v + gate[..., None] * mx.reshape(ve_rows, (B, T, kv, hd))  # gate [B, T, kv]
+    H, hd = cfg.n_heads, cfg.head_dim
+    fused = cfg.attn_path == "fused"
+    q, k, v = qkv(p, pre, cfg, i, a_in, ve_rows, native_v=fused)
     is_global = cfg.is_global(i)
-    freqs = rope_freqs(cfg, is_global)
-    q = apply_rope(mx.transpose(q, (0, 2, 1, 3)), freqs)
-    k = apply_rope(mx.transpose(k, (0, 2, 1, 3)), freqs)
-    v = mx.transpose(v, (0, 2, 1, 3))
-    if cfg.attn_path == "fused":
+    if fused:
         kind = "global" if is_global else "sliding"
-        o = attend(q, k, v, Bounds(masks[kind + ".lo"], masks[kind + ".qend"]))
+        o = attend(q, k, v, Bounds(masks[kind + ".lo"], masks[kind + ".qend"]), native_v=True)
         return dense(mx.reshape(o, (B, T, H * hd)), p[pre + "o.weight"])
     scale = hd**-0.5
     sdpa = mx.fast.scaled_dot_product_attention
@@ -209,6 +213,50 @@ def attention(
     return dense(mx.reshape(mx.transpose(o, (0, 2, 1, 3)), (B, T, H * hd)), p[pre + "o.weight"])
 
 
+def qkv(
+    p: Params,
+    pre: str,
+    cfg: ModelConfig,
+    i: int,
+    a_in: mx.array,
+    ve_rows: mx.array | None,
+    offset: int = 0,
+    native_v: bool = False,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Layer i's q [B, H, T, hd] and k, v [B, kv, T, hd], RoPE at positions offset..offset + T - 1.
+
+    With `native_v`, v stays [B, T, kv, hd], the layout the fused attention reads without a copy.
+    """
+    B, T, _ = a_in.shape
+    H, kv, hd, eps = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps
+    if B * T >= FUSE_PROJ_TOKENS:
+        dt = a_in.dtype
+        w_qkv = mx.concatenate(
+            [
+                p[pre + "q.weight"].astype(dt),
+                p[pre + "k.weight"].astype(dt),
+                p[pre + "v.weight"].astype(dt),
+            ],
+            axis=0,
+        )
+        q_raw, k_raw, v_raw = mx.split(a_in @ w_qkv.T, [H * hd, H * hd + kv * hd], axis=-1)
+    else:
+        q_raw = dense(a_in, p[pre + "q.weight"])
+        k_raw = dense(a_in, p[pre + "k.weight"])
+        v_raw = dense(a_in, p[pre + "v.weight"])
+    q = rms_norm(mx.reshape(q_raw, (B, T, H, hd)), p[pre + "q_norm.weight"], eps)
+    k = rms_norm(mx.reshape(k_raw, (B, T, kv, hd)), p[pre + "k_norm.weight"], eps)
+    v = rms_norm(mx.reshape(v_raw, (B, T, kv, hd)), None, eps)
+    if ve_rows is not None:
+        gate = 3.0 * mx.sigmoid(dense(a_in[..., : cfg.ve_gate_width], p[pre + "ve_gate.weight"]))
+        v = v + gate[..., None] * mx.reshape(ve_rows, (B, T, kv, hd))  # gate [B, T, kv]
+    is_global = cfg.is_global(i)
+    freqs = rope_freqs(cfg, is_global)
+    q = apply_rope(mx.transpose(q, (0, 2, 1, 3)), freqs, offset)
+    k = apply_rope(mx.transpose(k, (0, 2, 1, 3)), freqs, offset)
+    return q, k, v if native_v else mx.transpose(v, (0, 2, 1, 3))
+
+
 # - RoPE on all head dimensions, half-split layout: θ 10⁴ on sliding layers and 10⁶ on global
 #   layers. `rope.global_fraction` p < 1 keeps the fastest p·hd/2 pairs' periods on global
 #   layers and gives the rest an infinite one, so they never rotate (`rope(dims=…)` spreads the
@@ -217,21 +265,26 @@ def attention(
 #   previous one, masked to exactly W keys, so the executed scores are T·2W per head instead of
 #   T². `attn.path` masked keeps the full [B, 1, T, T] mask with the window as the oracle path.
 # Shape legend: B batch, T positions, h heads, D head size, W window, nb = T / W bands.
-def rope_freqs(cfg: ModelConfig, is_global: bool) -> mx.array:
-    """The periods (wavelength / 2π) of each pair (i, i + hd/2) for one layer type, FP32."""
-    D = cfg.head_dim
-    theta = cfg.rope_theta_global if is_global else cfg.rope_theta_local
-    periods = theta ** (np.arange(0, D, 2) / D)
-    if is_global and cfg.rope_global_fraction < 1:
-        kept = round(cfg.rope_global_fraction * D / 2)
-        periods = np.where(np.arange(D // 2) < kept, periods, np.inf)
+@functools.lru_cache(maxsize=16)
+def _rope_freqs(head_dim: int, theta: float, frac: float) -> mx.array:
+    periods = theta ** (np.arange(0, head_dim, 2) / head_dim)
+    if frac < 1:
+        kept = round(frac * head_dim / 2)
+        periods = np.where(np.arange(head_dim // 2) < kept, periods, np.inf)
     return mx.array(periods.tolist(), dtype=mx.float32)
 
 
-def apply_rope(x: mx.array, freqs: mx.array) -> mx.array:
-    """Rotate x [B, h, T, D] at positions 0..T-1."""
+def rope_freqs(cfg: ModelConfig, is_global: bool) -> mx.array:
+    """The periods (wavelength / 2π) of each pair (i, i + hd/2) for one layer type, FP32."""
+    theta = cfg.rope_theta_global if is_global else cfg.rope_theta_local
+    frac = cfg.rope_global_fraction if is_global else 1.0
+    return _rope_freqs(cfg.head_dim, theta, frac)
+
+
+def apply_rope(x: mx.array, freqs: mx.array, offset: int = 0) -> mx.array:
+    """Rotate x [B, h, T, D] at positions offset..offset + T - 1."""
     return mx.fast.rope(
-        x, x.shape[-1], traditional=False, base=None, scale=1.0, offset=0, freqs=freqs
+        x, x.shape[-1], traditional=False, base=None, scale=1.0, offset=offset, freqs=freqs
     )
 
 
@@ -306,12 +359,11 @@ def build_masks(segment_ids: mx.array, cfg: ModelConfig) -> dict[str, mx.array]:
     W = cfg.window
     sliding = W is not None and not all(cfg.is_global(i) for i in range(cfg.n_layers))
     if cfg.attn_path == "fused":
-        kinds = {"global": None, "sliding": W} if sliding else {"global": None}
-        return {
-            f"{kind}.{name}": a
-            for kind, w in kinds.items()
-            for name, a in bounds(seg, w)._asdict().items()
-        }
+        glob, slid = bounds_pair(seg, W if sliding else None)
+        fused_masks = {"global.lo": glob.lo, "global.qend": glob.qend}
+        if slid is not None:
+            fused_masks |= {"sliding.lo": slid.lo, "sliding.qend": slid.qend}
+        return fused_masks
     out = {"global": _full_mask(seg, None, cfg.doc_mask)}
     if W is None or not sliding:
         return out
@@ -351,11 +403,17 @@ def ve_rows(p: Params, i: int, ids: mx.array, dtype: mx.Dtype) -> mx.array | Non
 #     z[head.masked_ids] = -inf              # ids 1-16 by default: zero probability
 # The upcast comes before the multiplier, because 1/6 is not a BF16 number.
 # Shape legend: d width, V vocabulary.
+@functools.lru_cache(maxsize=16)
+def _masked_id_mask(vocab_size: int, masked_ids: tuple[int, ...]) -> mx.array:
+    m = [False] * vocab_size
+    for i in masked_ids:
+        m[i] = True
+    return mx.array(m, mx.bool_)
+
+
 def masked_id_mask(cfg: ModelConfig) -> mx.array:
     """[V] bool: True at the ids the head masks to -inf."""
-    m = np.zeros((cfg.vocab_size,), np.bool_)
-    m[list(cfg.masked_ids)] = True
-    return mx.array(m.tolist(), mx.bool_)
+    return _masked_id_mask(cfg.vocab_size, cfg.masked_ids)
 
 
 def finish_logits(z: mx.array, cfg: ModelConfig, masked: mx.array) -> mx.array:

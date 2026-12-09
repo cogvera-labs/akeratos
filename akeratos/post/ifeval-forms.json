@@ -1,0 +1,30 @@
+{
+ "about": "Each instruction form of forms.py as IFEval's instruction id and its build_description arguments: 'args' maps an argument to the row's value of that name, 'const' gives fixed arguments, and 'codes' turns a language's name into IFEval's code. 'example' fills every placeholder for the wording check. Read by tests/hardware/ifeval_rows.py.",
+ "codes": {"English": "en"},
+ "forms": {
+  "words_fewer": {"id": "length_constraints:number_words", "args": {"num_words": "n"}, "const": {"relation": "less than"}, "example": {"n": 50}},
+  "words_at_least": {"id": "length_constraints:number_words", "args": {"num_words": "n"}, "const": {"relation": "at least"}, "example": {"n": 50}},
+  "sentences_fewer": {"id": "length_constraints:number_sentences", "args": {"num_sentences": "n"}, "const": {"relation": "less than"}, "example": {"n": 5}},
+  "sentences_at_least": {"id": "length_constraints:number_sentences", "args": {"num_sentences": "n"}, "const": {"relation": "at least"}, "example": {"n": 5}},
+  "paragraphs_divided": {"id": "length_constraints:number_paragraphs", "args": {"num_paragraphs": "n"}, "const": {}, "example": {"n": 3}},
+  "paragraph_first_word": {"id": "length_constraints:nth_paragraph_first_word", "args": {"num_paragraphs": "n", "nth_paragraph": "i", "first_word": "word"}, "const": {}, "example": {"n": 3, "i": 2, "word": "however"}},
+  "bullets_exactly": {"id": "detectable_format:number_bullet_lists", "args": {"num_bullets": "n"}, "const": {}, "example": {"n": 4}},
+  "sections": {"id": "detectable_format:multiple_sections", "args": {"section_spliter": "marker", "num_sections": "n"}, "const": {}, "example": {"n": 3, "marker": "Section"}},
+  "keywords_include": {"id": "keywords:existence", "args": {"keywords": "words"}, "const": {}, "example": {"words": ["energy", "market"]}},
+  "keyword_at_least": {"id": "keywords:frequency", "args": {"keyword": "word", "frequency": "n"}, "const": {"relation": "at least"}, "example": {"word": "energy", "n": 3}},
+  "keyword_fewer": {"id": "keywords:frequency", "args": {"keyword": "word", "frequency": "n"}, "const": {"relation": "less than"}, "example": {"word": "energy", "n": 3}},
+  "words_forbidden": {"id": "keywords:forbidden_words", "args": {"forbidden_words": "words"}, "const": {}, "example": {"words": ["energy", "market"]}},
+  "letter_at_least": {"id": "keywords:letter_frequency", "args": {"letter": "letter", "let_frequency": "n"}, "const": {"let_relation": "at least"}, "example": {"letter": "e", "n": 20}},
+  "letter_fewer": {"id": "keywords:letter_frequency", "args": {"letter": "letter", "let_frequency": "n"}, "const": {"let_relation": "less than"}, "example": {"letter": "z", "n": 5}},
+  "end_phrase": {"id": "startend:end_checker", "args": {"end_phrase": "phrase"}, "const": {}, "example": {"phrase": "the rest of the day."}},
+  "quotation": {"id": "startend:quotation", "args": {}, "const": {}, "example": {}},
+  "lowercase": {"id": "change_case:english_lowercase", "args": {}, "const": {}, "example": {}},
+  "uppercase": {"id": "change_case:english_capital", "args": {}, "const": {}, "example": {}},
+  "capital_words_fewer": {"id": "change_case:capital_word_frequency", "args": {"capital_frequency": "n"}, "const": {"capital_relation": "less than"}, "example": {"n": 5}},
+  "no_commas": {"id": "punctuation:no_comma", "args": {}, "const": {}, "example": {}},
+  "json": {"id": "detectable_format:json_format", "args": {}, "const": {}, "example": {}},
+  "repeat_request": {"id": "combination:repeat_prompt", "args": {"prompt_to_repeat": "request"}, "const": {}, "example": {"request": "Explain how a rainbow forms."}},
+  "two_responses": {"id": "combination:two_responses", "args": {}, "const": {}, "example": {}},
+  "language": {"id": "language:response_language", "args": {"language": "language"}, "const": {}, "example": {"language": "English"}}
+ }
+}

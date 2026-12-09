@@ -128,19 +128,20 @@ def _source(
     if kind not in (None, "packed"):
         raise ConfigError("the checkpoint's source is not a packed store")
     split = Split(Path(a.data).expanduser(), vocab=vocab)
-    fit = preflight(
-        split,
-        a.rows * a.accum,
-        a.seq_len,
-        a.tokens,
-        vocab=vocab,
-        data_seed=data_seed,
-        buffer=a.buffer,
-    )
-    _say(
-        f"data: one epoch feeds {fit['steps_fed']:,} steps of {a.rows * a.accum} x {a.seq_len}; "
-        f"the run needs {fit['steps']:,}"
-    )
+    if not saved:
+        fit = preflight(
+            split,
+            a.rows * a.accum,
+            a.seq_len,
+            a.tokens,
+            vocab=vocab,
+            data_seed=data_seed,
+            buffer=a.buffer,
+        )
+        _say(
+            f"data: one epoch feeds {fit['steps_fed']:,} steps of {a.rows * a.accum} x {a.seq_len}; "
+            f"the run needs {fit['steps']:,}"
+        )
     try:
         packer = Packer(
             split,

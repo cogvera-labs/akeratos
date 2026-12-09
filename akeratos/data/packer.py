@@ -153,6 +153,9 @@ class Packer:
         if not allow_reserved <= frozenset(range(low, high + 1)):
             raise ValueError(f"allow_reserved names ids outside {low}-{high}")
         self.refused = np.array(sorted(set(range(low, high + 1)) - allow_reserved), dtype=np.int64)
+        self._refused_lut = np.zeros(max(vocab, high + 1), dtype=np.bool_)
+        if len(self.refused):
+            self._refused_lut[self.refused] = True
         key = hashlib.sha256(self.lengths.tobytes())
         key.update(f"data_seed {data_seed} buffer {buffer} rows {rows} seq_len {seq_len}".encode())
         self.fingerprint = key.hexdigest()
@@ -160,9 +163,10 @@ class Packer:
         self.epoch = self.cursor = self.read = self.used = 0
         if state is not None:
             self._resume(state)
-        self.order = self._permutation(self.epoch)
+        self.order = self.permutation(self.epoch)
 
-    def _permutation(self, epoch: int) -> Ids:
+    def permutation(self, epoch: int) -> Ids:
+        """The order in which epoch `epoch` reads the documents."""
         return _order(len(self.lengths), self.data_seed, epoch)
 
     def _pull(self) -> tuple[int, int]:
@@ -170,7 +174,7 @@ class Packer:
             if self.epoch + 1 >= self.epochs:
                 raise ExhaustedError(f"every document has been read {self.epochs} time(s)")
             self.epoch, self.cursor = self.epoch + 1, 0
-            self.order = self._permutation(self.epoch)
+            self.order = self.permutation(self.epoch)
             warnings.warn(f"data epoch {self.epoch}: re-reading documents", stacklevel=2)
         doc = int(self.order[self.cursor])
         self.cursor += 1
@@ -194,7 +198,7 @@ class Packer:
             broken = f"an id outside 0-{self.vocab - 1}"
         elif part[0] != SEP_ID or (part[1:] == SEP_ID).any():
             broken = f"id {SEP_ID} not exactly at its start"
-        elif np.isin(part, self.refused).any():
+        elif self._refused_lut[part].any():
             broken = "a reserved id not in allow_reserved"
         if broken:
             raise DataMismatchError(f"document {doc} breaks the format: {broken}")

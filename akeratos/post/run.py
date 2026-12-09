@@ -7,13 +7,14 @@ instead of fresh weights, so the step, the log, `run.json`, the save and the res
 - The dense weights are the base's raw weights or its EMA. The optimiser state is new, so
   `optim` and `recipe` are stage 1's own.
 - `post.stage` unmasks ids 1 and 2. Every other reserved id stays masked, the abstention token's
-  too, so abstention is by threshold.
+  too, so abstention is by threshold. Stage 1 starts the rows of ids 1 and 2 at the mean row,
+  unless the base trained them: a mid-training base whose mix held chat documents.
 - The table is frozen (`post.table` off): its term enters every site, but its gradient is
   dropped and it takes no event, so its shards and read counts stay the base's. It is still
   written into every checkpoint, so `eval.heldout` scores a stage-1 checkpoint and a resume
   loads it.
-- `run.json` and the checkpoints carry a `post` record, so a resume with another base or
-  setting is refused.
+- `run.json` and the checkpoints carry a `post` record, so a resume with another base, split
+  or setting is refused.
 """
 
 from __future__ import annotations
@@ -34,7 +35,8 @@ from akeratos.configs import ModelConfig
 from akeratos.data.packer import segment_ids
 from akeratos.errors import AkeratosError, ConfigError
 from akeratos.eval.heldout import no_write_back
-from akeratos.model import EMBED, Params, kind_of
+from akeratos.macops import clone_file
+from akeratos.model import EMBED, Params, kind_of, param_shapes
 from akeratos.post.data import STAGE1_IDS
 from akeratos.table.accum import Accumulator
 from akeratos.table.config import TableConfig
@@ -62,6 +64,16 @@ def marker_rows(params: Mapping[str, mx.array], ids: Sequence[int] = STAGE1_IDS)
         mean = mx.mean(E, axis=0, keepdims=True)
         out[name] = mx.where(mx.array(mask.tolist(), mx.bool_), mean, E)
     return out
+
+
+def untrained_markers(base: Checkpoint) -> tuple[int, ...]:
+    """The ids 1 and 2 that `base` still masks, whose rows stage 1 resets.
+
+    A pre-training base masks both. A mid-training base whose mix held chat documents unmasked
+    them and trained their rows (`akeratos/train/fork.py`), so stage 1 keeps those rows.
+    """
+    masked = set(base.state["config"]["model"]["masked_ids"])
+    return tuple(i for i in STAGE1_IDS if i in masked)
 
 
 def base_weights(c: Checkpoint, weights: str) -> Params:
@@ -92,11 +104,13 @@ def load_table(c: Checkpoint, cfg: ModelConfig, *, reads: bool = False) -> Table
         raise ConfigError(f"{c.path}: the run's table: {e}") from e
 
 
-def frozen_gather(table: Table, ids: NDArray[np.int32]) -> WorkingSet:
+def frozen_gather(
+    table: Table, ids: NDArray[np.int32], *, evaluated: bool = True, trusted: bool = False
+) -> WorkingSet:
     """`table.gather` of `ids`' keys with read counting suspended, so `table.reads` is unchanged."""
     reads, table.reads = table.reads, None
     try:
-        return table.gather(table.keys(ids))
+        return table.gather(table.keys(ids, trusted=trusted), evaluated=evaluated)
     finally:
         table.reads = reads
 
@@ -112,6 +126,8 @@ class SFTRun(Run):
     weights it started from, the rate factor and the switches. `weights` picks `raw` or `ema`
     from `base`. The other arguments are `Run`'s.
     """
+
+    _table_frozen: bool = True
 
     def __init__(
         self,
@@ -133,7 +149,19 @@ class SFTRun(Run):
         compile: bool = True,
         accum: int = 1,
         meta: Mapping[str, Any] | None = None,
+        preloaded_weights: Params | None = None,
     ) -> None:
+        if preloaded_weights is not None:
+            params = dict(preloaded_weights)
+        else:
+            params = base_weights(base, weights)
+            if set(params) != set(param_shapes(cfg)):
+                raise ConfigError(f"{base.path} holds other weights than the model")
+            if post["stage"] == 1:  # later stages keep the marker rows their base trained
+                params = marker_rows(params, untrained_markers(base))
+            evaluate(params)
+        if set(params) != set(param_shapes(cfg)):
+            raise ConfigError(f"{base.path} holds other weights than the model")
         super().__init__(
             cfg,
             o,
@@ -149,17 +177,24 @@ class SFTRun(Run):
             meta=meta,
             table=table,
             clock=clock,
+            init_weights=params,
         )
-        params = base_weights(base, weights)
-        if set(params) != set(self.stepper.params):
-            raise ConfigError(f"{base.path} holds other weights than the model")
-        if post["stage"] == 1:  # later stages keep the marker rows their base trained
-            params = marker_rows(params)
-        evaluate(params)
-        self.stepper.params = params
-        if self.ema is not None:
-            self.ema.reset(params)
         self.post = dict(post)
+        base_table = base.path / TABLE_DIR
+        self._base_table_dir: Path | None = (
+            base_table if table is not None and (base_table / "table.json").is_file() else None
+        )
+
+    def write_table(self, path: Path) -> object:
+        """Clone the base checkpoint's frozen table files into `path` when present."""
+        if self._base_table_dir is None:
+            return super().write_table(path)
+        names: list[str] = []
+        for item in sorted(self._base_table_dir.iterdir()):
+            if item.is_file():
+                clone_file(item, path / item.name)
+                names.append(item.name)
+        return names
 
     def config(self) -> dict[str, Any]:
         """The pretraining run's configs and the stage's `post` record."""
@@ -178,6 +213,15 @@ class SFTRun(Run):
         """`load_table` with the read counts: the entry point reaches it through the run class."""
         return load_table(c, cfg, reads=True)
 
+    @staticmethod
+    def prepared_weights(c: Checkpoint, weights: str, stage: int) -> Params:
+        """Load and prepare `c`'s dense/EMA weights once (including stage-1 marker rows)."""
+        p = base_weights(c, weights)
+        if stage == 1:  # later stages keep the marker rows their base trained
+            p = marker_rows(p, untrained_markers(c))
+        evaluate(p)
+        return p
+
     def assistant_loss(self, rows: tuple[NDArray[np.int32], NDArray[np.float32]], B: int) -> float:
         """`assistant_loss` of the current raw weights, with the run's table and compute dtype."""
         params, cfg, dtype = self.stepper.params, self.cfg, self.compute_dtype
@@ -186,7 +230,7 @@ class SFTRun(Run):
     def _table_step(
         self,
         table: Table,
-        acc: Accumulator,
+        acc: Accumulator | None,
         t: int,
         s: float,
         batches: list[StepRows],
@@ -200,7 +244,7 @@ class SFTRun(Run):
 
         def build(i: int) -> Callable[[], tuple[mx.array, ...]]:
             def batch() -> tuple[mx.array, ...]:
-                ws = frozen_gather(table, batches[i].ids)
+                ws = frozen_gather(table, batches[i].ids, evaluated=False, trusted=True)
                 return (ws.W, ws.idx, *micro[i])
 
             return batch
@@ -229,6 +273,8 @@ def assistant_loss(
     total, count = 0.0, 0.0
     plain = make_loss_fn(cfg, dtype)
     with_table = make_table_loss_fn(cfg, dtype)
+    plain_c = mx.compile(plain)
+    table_c = mx.compile(with_table)
 
     for a in range(0, len(ids), B):
         x, m = ids[a : a + B], mask[a : a + B]
@@ -238,11 +284,12 @@ def assistant_loss(
         n = float(args[4])
         if n == 0:
             continue
+        full = len(x) == B
         if table is None:
-            loss = plain(params, *args)
+            loss = (plain_c if full else plain)(params, *args)
         else:
-            ws = frozen_gather(table, inputs)
-            loss, _ = with_table(params, ws.W, ws.idx, *args)
+            ws = frozen_gather(table, inputs, evaluated=False)
+            loss, _ = (table_c if full else with_table)(params, ws.W, ws.idx, *args)
         total += float(loss) * n
         count += n
     if count == 0:

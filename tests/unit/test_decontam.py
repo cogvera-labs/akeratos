@@ -354,3 +354,32 @@ def test_a_line_separator_inside_a_message_does_not_split_the_line(tmp_path: Pat
     done = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
     assert done.returncode == 0, done.stderr
     assert read_items(items / "sft.items.jsonl", V, FP).ids == ["wc:0", "wc:1"]
+
+
+PINNED = {  # SHA-256 of each record, as the scan wrote it before it could read other sets
+    "piqa.decontam.json": "ad7b32a60d21381fa88881a3eb609977661beb4142d17023a23f287d2d5ac99d",
+    "sft.decontam.json": "d4bd05a4846c4be2efb7e04a94d299e24c7af759f547a23ee88e03d88d7cf03f",
+}
+
+
+def test_a_base_store_scan_writes_the_bytes_it_wrote_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The scan of a base store, with every kind of finding, writes the records it always did."""
+    item, quote = rand_doc(1, 20), rand_doc(2, 16)
+    host = np.concatenate([rand_doc(3, 30), item[3:18], rand_doc(4, 10), quote])
+    store = write_train(tmp_path / "store", [[rand_doc(5, 50)], [rand_doc(6, 40), host]])
+    fp = {"fingerprint": FP, "inputs": {"tokenizer_sha256": SHA}}
+    (store / "fingerprint.json").write_text(json.dumps(fp))
+    evals = [{"id": "0", "segments": [item.tolist()]}, {"id": "1", "segments": [[17] * 5]}]
+    evals.append({"id": "2", "segments": [rand_doc(7, 30).tolist()]})
+    convs = [{"id": "a", "segments": [quote.tolist(), [18] * 3]}]
+    convs.append({"id": "b", "segments": [item[:14].tolist()]})
+    convs.append({"id": "c", "segments": [rand_doc(8, 25).tolist()]})
+    a = write_items(tmp_path / "piqa.items.jsonl", header(items=3), evals)
+    b = write_items(tmp_path / "sft.items.jsonl", header(set="sft", kind="sft", items=3), convs)
+    monkeypatch.chdir(tmp_path)
+    assert decontam.main(["--store", "store", "--items", str(a), str(b), "--out", "out"]) == 0
+    capsys.readouterr()
+    got = {n: hashlib.sha256((tmp_path / "out" / n).read_bytes()).hexdigest() for n in PINNED}
+    assert got == PINNED

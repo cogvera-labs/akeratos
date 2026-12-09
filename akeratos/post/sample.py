@@ -20,7 +20,7 @@ from akeratos.configs import from_keys
 from akeratos.data.chat import IM_START
 from akeratos.errors import ConfigError, DataMismatchError
 from akeratos.eval.heldout import make_parent_dirs
-from akeratos.infer import greedy
+from akeratos.infer import Decoder
 from akeratos.post.data import documents, prompt_of
 from akeratos.post.run import SFTRun, base_weights, load_table
 from akeratos.train.loop import DTYPES
@@ -57,17 +57,16 @@ def _samples(a: argparse.Namespace) -> dict[str, Any]:
         raise ConfigError(f"{c.path}: the run's model configuration: {e}") from e
     params = base_weights(c, a.weights)
     table = load_table(c, cfg)
-    docs = documents(a.data, cfg.vocab_size)
+    docs = documents(a.data, cfg.vocab_size)[: a.n]
+    if not docs:
+        raise DataMismatchError(f"{a.data}: no conversation to sample")
+    ctxs = [prompt_of(doc)[0].tolist() for doc in docs]
+    decoder = Decoder(params, cfg, table=table, dtype=DTYPES[a.compute_dtype])
+    decoded = decoder.decode_batch(ctxs, a.max_new)
     lines: list[dict[str, Any]] = []
-    for i, doc in enumerate(docs[: a.n]):
-        start, _ = prompt_of(doc)
-        s = greedy(
-            params, cfg, start.tolist(), a.max_new, table=table, dtype=DTYPES[a.compute_dtype]
-        )
+    for i, s in enumerate(decoded):
         ok = s.stopped and bool(s.ids) and IM_START not in s.ids
         lines.append({"i": i, "ids": list(s.ids), "stopped": s.stopped, "complies": ok})
-    if not lines:
-        raise DataMismatchError(f"{a.data}: no conversation to sample")
     if a.out is not None:
         a.out.write_text("".join(json.dumps(x) + "\n" for x in lines))
     n = len(lines)

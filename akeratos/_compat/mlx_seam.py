@@ -11,6 +11,7 @@ the seam over `mlx.optimizers.AdamW`, and the only reads of MLX's allocator coun
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -21,6 +22,16 @@ import mlx.optimizers as optim
 def evaluate(*trees: object) -> None:
     """`mx.eval` over arrays and nested lists, tuples or dicts of arrays."""
     mx.eval(*trees)
+
+
+def async_evaluate(*trees: object) -> None:
+    """`mx.async_eval` over arrays and nested lists, tuples or dicts of arrays."""
+    mx.async_eval(*trees)
+
+
+def compile_shapeless[F: Callable[..., Any]](fn: F) -> F:
+    """`mx.compile` with `shapeless=True` for variable-length working sets."""
+    return cast(F, mx.compile(fn, shapeless=True))
 
 
 def scatter_add(a: mx.array, rows: mx.array, values: mx.array) -> mx.array:

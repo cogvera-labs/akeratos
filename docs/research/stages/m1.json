@@ -1,0 +1,8 @@
+{"format": "metalforge.mix/v1",
+ "components": [
+  {"name": "text", "path": "~/mf-data/9545f2d205efd574/train", "base": true},
+  {"name": "stories", "path": "~/mf-mix/stories-705cbb4222c1c12a/train", "share": 0.0902},
+  {"name": "textbooks", "path": "~/mf-mix/textbooks-0e86735a5a735a9c/train", "share": 0.0444},
+  {"name": "maths", "path": "~/mf-mix/maths-ebb89a910f6723c6/train", "share": 0.0245},
+  {"name": "questions", "path": "~/mf-mix/questions-bc5aeb8edb83645b/train", "share": 0.00816},
+  {"name": "chat", "path": "~/mf-sft/sft-2b9c4d1ad3fbd87d/train", "share": 0.0347, "reserved": [1, 2]}]}

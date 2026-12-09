@@ -313,6 +313,17 @@ def test_refuses_the_trainers_flags(tmp_path: Path, capsys, trainer, why) -> Non
     assert not out.exists()
 
 
+def test_a_stage_named_without_the_cache_cap_is_refused(tmp_path: Path, capsys) -> None:
+    out = tmp_path / "run"
+    with pytest.raises(SystemExit) as stop:
+        macops.main(
+            ["--", "--entry", "midtrain", "--out", str(out)], probes=FakeProbes(lambda t: SAFE)
+        )
+    assert stop.value.code == 2
+    assert "--entry needs --cache-limit-gb" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_refuses_while_stop_exists(tmp_path: Path, capsys) -> None:
     (tmp_path / "STOP").write_text("2026-10-21T00:00:00.000Z thermal pressure level 4\n")
     code = macops.main(["--", "--out", str(tmp_path)], probes=FakeProbes(lambda t: SAFE))
@@ -377,6 +388,32 @@ def test_main_hands_the_cache_cap_to_the_child_command(tmp_path, monkeypatch) ->
         "3.81",
         "--out",
         str(tmp_path),
+    ]
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        ["--entry", "midtrain", "--from", "runs/billet", "--mix", "mix.json"],
+        ["--entry", "finetune", "--base", "runs/mid", "--data", "chat", "--tokens", "1e6"],
+    ],
+    ids=["midtrain", "finetune"],
+)
+def test_the_child_of_a_later_stage_runs_it_through_the_cli_with_the_cap(
+    tmp_path, monkeypatch, stage: list[str]
+) -> None:
+    seen: list[Runner] = []
+    monkeypatch.setattr(Runner, "guarded", lambda self: seen.append(self) or 0)
+    flags = [*stage, "--out", str(tmp_path / "run"), "--ckpt-every", "50"]
+    argv = ["--cache-limit-gb", "3.81", "--", *flags]
+    assert macops.main(argv, probes=FakeProbes(lambda t: SAFE)) == 0
+    assert seen[0]._out == tmp_path / "run"  # the stage's --out holds the guard's log
+    assert seen[0]._argv[-4 - len(flags) :] == [
+        "-c",
+        macops.RUN_TRAINER,
+        "--cache-limit-gb",
+        "3.81",
+        *flags,
     ]
 
 

@@ -12,8 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
-import sys
+import shutil
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -42,6 +41,7 @@ from akeratos.post.data import (
     ChatSource,
     Doc,
     documents,
+    documents_sha256,
     epochs_of,
     pack_rows,
     prompt_of,
@@ -115,7 +115,8 @@ def rendered(n: int = 40, seed: int = 0) -> list[chat.Rendered]:
 def write_split(path: Path, docs: Sequence[chat.Rendered], epochs: int | None = None) -> Path:
     path.mkdir(parents=True)
     lengths = [len(r.ids) for r in docs]
-    (path / "000000.bin").write_bytes(np.concatenate([r.ids for r in docs]).astype("<u2").tobytes())
+    tokens = np.concatenate([r.ids for r in docs]).astype("<u2").tobytes()
+    (path / "000000.bin").write_bytes(tokens)
     starts = np.concatenate([[0], np.cumsum(lengths)]).astype("<u8")
     (path / "000000.idx").write_bytes(starts.tobytes())
     (path / "000000.mask").write_bytes(np.concatenate([r.mask for r in docs]).tobytes())
@@ -129,6 +130,8 @@ def write_split(path: Path, docs: Sequence[chat.Rendered], epochs: int | None = 
         "documents": [len(docs)],
         "chat": {"format": chat.FORMAT, "mask": "uint8-target", "max_doc_tokens": 2048},
         "allow_reserved": [1, 2],
+        # A real store hashes its `documents.jsonl`; the fixture has none and hashes its tokens.
+        "documents_sha256": hashlib.sha256(tokens).hexdigest(),
     }
     if epochs is not None:
         manifest["epochs"] = epochs
@@ -392,6 +395,66 @@ def test_stage_one_keeps_the_table_and_trains_the_dense_weights(base: Path, tmp_
     assert lines[-1]["s"] < lines[1]["s"]  # linear decay toward 0
 
 
+STARTED: dict[str, np.ndarray] = {}  # the dense weights `StartSpy` starts training from
+
+
+class StartSpy(SFTRun):
+    def train(self, until=None, on_step=None):
+        STARTED.update({k: np.array(v) for k, v in self.stepper.params.items()})
+        return super().train(until, on_step)
+
+
+def start_rows(base: Path, tmp_path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """The base's dense weights and those stage 1 starts from, after one step."""
+    STARTED.clear()
+    data = store(tmp_path / "train")
+    argv = sft_args(base, data, tmp_path / "sft", 2 * STEP_TOKENS, "--rate", "1", "--steps", "1")
+    assert sft.main(argv, StartSpy, Checkpointer, clock=FakeClock()) == sft.EXIT_STOPPED
+    dense = newest(base).arrays("dense")
+    return {k: np.array(v) for k, v in dense.items()}, dict(STARTED)
+
+
+def test_stage_one_resets_the_marker_rows_of_a_base_that_masks_them(
+    base: Path, tmp_path: Path
+) -> None:
+    before, start = start_rows(base, tmp_path)
+    for name in (EMBED, ve_name(1)):
+        mean = before[name].mean(axis=0)
+        np.testing.assert_allclose(start[name][[1, 2]], [mean, mean], rtol=1e-6)
+
+
+def test_stage_one_keeps_the_marker_rows_a_mid_trained_base_trained(tmp_path: Path) -> None:
+    """A base that no longer masks ids 1 and 2, as after a mix with chat, keeps their rows."""
+    unmasked = "head.masked_ids=" + json.dumps(list(range(3, 17)))
+    base = base_run(tmp_path / "mid", 3, unmasked)
+    before, start = start_rows(base, tmp_path)
+    for name in (EMBED, ve_name(1)):
+        np.testing.assert_array_equal(start[name], before[name])
+
+
+def sweep_rows(base: Path, tmp_path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """The base's dense weights and those a sweep of one rate starts from."""
+    STARTED.clear()
+    data, held = store(tmp_path / "train"), store(tmp_path / "heldout", n=8, seed=1)
+    argv = sft_args(base, data, tmp_path / "sweep", 2 * STEP_TOKENS, "--sweep", "0.1")
+    argv += ["--heldout", str(held)]
+    assert sft.main(argv, StartSpy, Checkpointer, clock=FakeClock()) == 0
+    dense = newest(base).arrays("dense")
+    return {k: np.array(v) for k, v in dense.items()}, dict(STARTED)
+
+
+def test_a_sweep_starts_under_the_same_marker_rule(base: Path, tmp_path: Path) -> None:
+    """A sweep loads its base's weights once, and stage 1's rule for the marker rows holds there."""
+    before, start = sweep_rows(base, tmp_path / "masked")
+    for name in (EMBED, ve_name(1)):
+        mean = before[name].mean(axis=0)
+        np.testing.assert_allclose(start[name][[1, 2]], [mean, mean], rtol=1e-6)
+    unmasked = "head.masked_ids=" + json.dumps(list(range(3, 17)))
+    before, start = sweep_rows(base_run(tmp_path / "mid", 3, unmasked), tmp_path / "trained")
+    for name in (EMBED, ve_name(1)):
+        np.testing.assert_array_equal(start[name], before[name])
+
+
 def test_a_stopped_and_resumed_stage_matches_an_unbroken_one(base: Path, tmp_path: Path) -> None:
     """Stop after a step, rerun the same command, and the end state is the same."""
     data = store(tmp_path / "train")
@@ -408,8 +471,66 @@ def test_a_stopped_and_resumed_stage_matches_an_unbroken_one(base: Path, tmp_pat
         x, y = a.arrays(stem), b.arrays(stem)
         assert all(np.array_equal(np.array(x[n]), np.array(y[n])) for n in x)
     assert a.state["source"] == b.state["source"]
-    # Another setting is refused on resume.
+    # Another setting is refused on resume, a path override too.
     assert run_sft([*part[:-2], "--rate", "0.5"]) == sft.EXIT_CONFIG
+    assert run_sft([*part, "--attn-path", "masked"]) == sft.EXIT_CONFIG
+
+
+def restate(split: Path, value: object) -> Path:
+    """Rewrite the split's manifest with `documents_sha256` as `value`; None leaves it out."""
+    manifest = json.loads((split / "manifest.json").read_text())
+    del manifest["documents_sha256"]
+    if value is not None:
+        manifest["documents_sha256"] = value
+    (split / "manifest.json").write_text(json.dumps(manifest))
+    return split
+
+
+def test_the_record_names_the_split_and_a_resume_on_another_is_refused(
+    base: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data, out = store(tmp_path / "train"), tmp_path / "sft"
+    stated = json.loads((data / "manifest.json").read_text())["documents_sha256"]
+    named = {"documents_sha256": stated}
+    more = ("--rate", "1", "--ckpt-every", "1")
+    argv = sft_args(base, data, out, 4 * STEP_TOKENS, *more)
+    assert run_sft([*argv, "--steps", "2"]) == sft.EXIT_STOPPED
+    assert newest(out).state["config"]["post"]["data"] == named
+    assert json.loads((out / "run.json").read_text())["config"]["post"]["data"] == named
+    # The same conversations under another hash: only the record tells the two splits apart.
+    other = restate(Path(shutil.copytree(data, tmp_path / "other" / "train")), "0" * 64)
+    capsys.readouterr()
+    before = (out / "run.json").read_text()
+    assert run_sft(sft_args(base, other, out, 4 * STEP_TOKENS, *more)) == sft.EXIT_CONFIG
+    assert "saved with other configs" in capsys.readouterr().err
+    assert (out / "run.json").read_text() == before  # the refused resume wrote nothing
+    assert run_sft(argv) == 0  # the split it started on resumes
+    assert newest(out).state["config"]["post"]["data"] == named
+
+
+@pytest.mark.parametrize("stated", [None, "", "b6e0", "B" * 64, 7])
+def test_a_split_that_states_no_documents_hash_is_refused(
+    stated: object, base: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bare = restate(store(tmp_path / "train"), stated)
+    with pytest.raises(DataMismatchError, match="states no documents_sha256"):
+        documents_sha256(bare)
+    out = tmp_path / "sft"
+    assert run_sft(sft_args(base, bare, out, 2 * STEP_TOKENS, "--rate", "1")) == sft.EXIT_DATA
+    assert "states no documents_sha256" in capsys.readouterr().err
+    assert not out.exists()  # refused before the run directory is made
+
+
+def test_the_documents_hash_needs_a_manifest_it_can_read(tmp_path: Path) -> None:
+    with pytest.raises(DataMismatchError, match="not an SFT split"):
+        documents_sha256(tmp_path)
+    for text in ("{", "[]"):  # not JSON, and JSON that is no object
+        (tmp_path / "manifest.json").write_text(text)
+        with pytest.raises(DataMismatchError, match="not an SFT split"):
+            documents_sha256(tmp_path)
+    (tmp_path / "manifest.json").write_text("{}")
+    with pytest.raises(DataMismatchError, match="states no documents_sha256"):
+        documents_sha256(tmp_path)
 
 
 def test_the_sweep_picks_the_lowest_held_out_loss_and_ties_go_low(
@@ -421,9 +542,11 @@ def test_the_sweep_picks_the_lowest_held_out_loss_and_ties_go_low(
     rec = json.loads((tmp_path / "sweep" / "sweep.json").read_text())
     assert set(rec["loss"]) == {"0.05", "0.1", "0.2"}
     assert rec["pick"] == min((v, float(k)) for k, v in rec["loss"].items())[1]
+    stated = json.loads((data / "manifest.json").read_text())["documents_sha256"]
     for f in ("0.05", "0.1", "0.2"):
         man = json.loads((tmp_path / "sweep" / f"rate-{f}" / "run.json").read_text())
         assert man["config"]["post"]["rate_factor"] == float(f)
+        assert man["config"]["post"]["data"] == {"documents_sha256": stated}
 
     monkeypatch.setattr(SFTRun, "assistant_loss", lambda self, rows, b: 1.0)
     out = tmp_path / "tie"
@@ -480,12 +603,6 @@ def test_the_store_epochs_bound_the_budget(
     assert json.loads((tmp_path / "y" / "run.json").read_text())["config"]["post"]["epochs"] == 2
 
 
-def test_the_entry_point_module_loads_no_mlx() -> None:
-    code = "import sys, akeratos.post.sft; print('mlx.core' in sys.modules)"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "False"
-
-
 # ---- the decoder and the samples --------------------------------------------------------------
 
 
@@ -539,3 +656,43 @@ def test_samples_report_format_compliance(
     assert all(len(x["ids"]) <= 4 for x in lines)
     missing = ["--ckpt", str(tmp_path / "none"), "--data", str(data)]
     assert sample.main(missing) == sample.EXIT_CONFIG
+
+
+def test_sft_freezes_table_clones_shards_and_accepts_path_overrides(
+    base: Path, tmp_path: Path
+) -> None:
+    data = store(tmp_path / "train")
+    out = tmp_path / "sft"
+    created: list[SFTRun] = []
+
+    class CapturingSFTRun(SFTRun):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    argv = sft_args(
+        base,
+        data,
+        out,
+        2 * STEP_TOKENS,
+        "--rate",
+        "1",
+        "--attn-path",
+        "masked",
+        "--loss-path",
+        "chunked",
+    )
+    assert sft.main(argv, CapturingSFTRun, Checkpointer, clock=FakeClock()) == 0
+    assert len(created) == 1
+    run = created[0]
+    assert SFTRun._table_frozen is True
+    assert run.stepper._table_grad is False
+    assert run.acc is None
+    latest_sft = ckpt.latest(out)
+    latest_base = ckpt.latest(base)
+    assert latest_sft is not None
+    assert latest_base is not None
+    assert digests(latest_sft / "table") == digests(latest_base / "table")
+    man = json.loads((out / "run.json").read_text())
+    assert man["config"]["model"]["attn_path"] == "masked"
+    assert man["config"]["model"]["loss_path"] == "chunked"

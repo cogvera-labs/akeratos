@@ -12,6 +12,14 @@ environment `requirements.txt` locks. It has four modes, each run from the repos
     `akeratos/eval/tasks.py` (lm-eval v0.4.13's zero-shot templates) and writes the set to ROOT/<set_id>/.
   verify --set ROOT/<set_id>: re-reads the set, every hash, count and item.
 
+`--tasks TASK ...` (check, fetch, prepare) limits a run to some tasks; the default is all eleven. A set's id is
+the hash of its tasks' rows, so the eleven give a new set and the first five alone give the first set's id.
+
+Licences: each card's tag must be the task table's, or the one `--accept-licence TASK=TAG` names (`none` for a
+card with no tag); fetch records the override. Where the Hub says "unknown", "other" or nothing, the table holds
+the source repository's own licence, so those tasks stop until the person running the script accepts the
+Hub's tag for them. A non-commercial tag is refused even when accepted.
+
 It never runs downloaded code, unpickles anything, sends a Hugging Face token, uses `datasets`, `transformers`
 or MLX, or writes outside its own folders. ROOT must not be a data store's root, whose check refuses any other
 folder in it: `~/mf-evals` is the suggested one.
@@ -57,6 +65,15 @@ def parse_pairs(pairs, what, check=None):
     return out
 
 
+def chosen(args):
+    """The tasks a run covers, in the table's order: `--tasks`, or all of them."""
+    names = args.tasks or list(mct.TASKS)
+    bad = [t for t in names if t not in mct.TASKS]
+    if bad or len(set(names)) != len(names):
+        raise Stop("config", "bad-option", f"--tasks {names}: each once, from {sorted(mct.TASKS)}")
+    return [t for t in mct.TASKS if t in names]
+
+
 def pins_of(args):
     """Each task's confirmed commit, from `--confirm-pins task=<40-hex>`, one per task.
 
@@ -65,10 +82,19 @@ def pins_of(args):
     fetch record and in the set's manifest.
     """
     pins = parse_pairs(args.confirm_pins, "--confirm-pins", base.check_revision)
-    if sorted(pins) != sorted(mct.TASKS):
+    if sorted(pins) != sorted(chosen(args)):
         raise Stop("config", "pins-not-confirmed", f"--confirm-pins needs one task=SHA for each of "
-                   f"{sorted(mct.TASKS)}, as check printed them")
+                   f"{sorted(chosen(args))}, as check printed them")
     return pins
+
+
+NON_COMMERCIAL = re.compile(r"(^|[-_ ])nc([-_ ]|$)|non-?commercial|research-only")
+
+
+def non_commercial(tag):
+    """Whether a card's tag (a string, a list or None) names a non-commercial licence."""
+    tags = tag if isinstance(tag, list) else [tag]
+    return any(t is not None and NON_COMMERCIAL.search(str(t).lower()) for t in tags)
 
 
 def licence_ok(spec, tag, accepted):
@@ -78,6 +104,8 @@ def licence_ok(spec, tag, accepted):
     The expected tag is the task table's (`akeratos/eval/tasks.py`). `check` and `fetch` stop on a missing
     or different tag that is not accepted, and an accepted one is recorded.
     """
+    if non_commercial(tag) or non_commercial(accepted.get(spec.name)):
+        return False
     tags = ["none" if t is None else str(t) for t in (tag if isinstance(tag, list) else [tag])]
     return spec.licence in tags or accepted.get(spec.name) in tags
 
@@ -99,14 +127,15 @@ def pick(spec, listing):
                f"{sorted(e['path'] for e in files)}")
 
 
-def survey(hub, rev_of, accepted, attempts, strict):
+def survey(hub, names, rev_of, accepted, attempts, strict):
     """Each task's info, listing, chosen file and card; refuses before any download.
 
     A layout miss stops fetch at once. Check (`strict` off) returns the misses instead, prints the
     other tasks as usual and stops as a configuration error with every miss, so one run shows each listing
     that needs a pattern."""
     plan, misses = {}, []
-    for t, spec in sorted(mct.TASKS.items()):
+    for t in sorted(names):
+        spec = mct.TASKS[t]
         rev = rev_of(t)
         info = base.retry(lambda: hub.info(spec.repo, "dataset", rev), f"{spec.repo} info", attempts)
         if strict and info["sha"] != rev:
@@ -143,12 +172,13 @@ def survey(hub, rev_of, accepted, attempts, strict):
 def check_mode(args):
     hub = (make_hub or base.HubClient)()
     accepted = parse_pairs(args.accept_licence, "--accept-licence")
-    plan, misses = survey(hub, lambda t: "main", accepted, {}, strict=False)
+    plan, misses = survey(hub, chosen(args), lambda t: "main", accepted, {}, strict=False)
     out, code = [], 0
     for t, p in plan.items():
         s, i, f = p["spec"], p["info"], p["file"]
         out.append(f"{t}: {s.repo}  live main {i['sha']}  (pass it as --confirm-pins {t}={i['sha']})")
         lic = "" if p["licence_ok"] else f"  LICENCE MISMATCH: expected {s.licence!r}"
+        lic += "  NON-COMMERCIAL: always refused" if non_commercial(i["license"]) else ""
         out.append(f"  gated {i['gated']!r}, private {i['private']!r}, licence {i['license']!r}{lic}")
         for e in [f] + ([p["card"]] if p["card"] else []):
             sec = e.get("security")
@@ -172,8 +202,11 @@ def fetch_mode(args):
     out = os.path.abspath(args.out)
     hub = (make_hub or base.HubClient)()
     attempts = {}
-    plan, _ = survey(hub, pins.__getitem__, accepted, attempts, strict=True)
+    plan, _ = survey(hub, sorted(pins), pins.__getitem__, accepted, attempts, strict=True)
     for t, p in plan.items():
+        if non_commercial(p["info"]["license"]) or non_commercial(accepted.get(t)):
+            raise Stop("gated", "licence", f"{p['spec'].repo}: licence tag {p['info']['license']!r} is "
+                       f"non-commercial, which no flag accepts")
         if not p["licence_ok"]:
             raise Stop("gated", "licence", f"{p['spec'].repo}: licence tag {p['info']['license']!r}, expected "
                        f"{p['spec'].licence!r} (--accept-licence {t}=<tag> is for the person running the script "
@@ -209,7 +242,7 @@ def fetch_mode(args):
             base.write_file(os.path.join(rawdir, "fetch.json"), json.dumps(rec, indent=1, sort_keys=True).encode())
         finally:
             os.close(fd)
-    base.summary(["fetched the five eval files at their confirmed pins"] + report)
+    base.summary([f"fetched {len(plan)} eval files at their confirmed pins"] + report)
     return 0
 
 
@@ -217,7 +250,8 @@ def read_rows(path, name):
     """The source file's rows as dicts: Parquet through pyarrow, JSONL as JSON data."""
     if name.endswith(".jsonl"):
         with open(path, "rb") as f:
-            return [json.loads(line) for line in f.read().decode("utf-8", errors="strict").splitlines() if line.strip()]
+            # "\n" alone ends a line: str.splitlines also breaks inside a string at U+0085 and U+2028.
+            return [json.loads(line) for line in f.read().decode("utf-8", errors="strict").split("\n") if line.strip()]
     import pyarrow.parquet as pq
     return pq.read_table(path).to_pylist()
 
@@ -238,7 +272,8 @@ def prepare_mode(args):
     pins = pins_of(args)
     out = os.path.abspath(args.out)
     sources, items, notes = {}, {}, []
-    for t, spec in sorted(mct.TASKS.items()):
+    for t in sorted(pins):
+        spec = mct.TASKS[t]
         rawdir = os.path.join(out, "raw", key(t), pins[t])
         try:
             with open(os.path.join(rawdir, "fetch.json"), "rb") as f:
@@ -313,6 +348,7 @@ def parse(argv):
     ap.add_argument("--set")
     ap.add_argument("--confirm-pins", nargs="+", metavar="TASK=SHA")
     ap.add_argument("--accept-licence", action="append", metavar="TASK=TAG")
+    ap.add_argument("--tasks", nargs="+", metavar="TASK", help="default: every task")
     ap.add_argument("--allow-unsafe-file", action="append")
     a = ap.parse_args(argv)
     if a.mode == "verify" and not a.set:

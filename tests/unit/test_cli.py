@@ -1,11 +1,11 @@
-"""`akeratos/cli.py`: `bake`'s help, `bake train`, `bake evaluate`, and `run_trainer`, the guarded
-trainer's entry.
+"""`akeratos/cli.py`: `bake`'s help, `bake train`, `bake midtrain`, `bake finetune`,
+`bake evaluate`, and `run_trainer`, every guarded stage's entry.
 
 `bake train`'s flags are checked against the named configurations without building a model:
 the trainer parses them and resolves them, and the result must be the released record, or for
 the starter Billet's configuration at the 10M model's size.
 
-`run_trainer` installs macops' MLX cache cap as `entry.main`'s setup hook.
+`run_trainer` installs macops' MLX cache cap as the stage `main`'s setup hook.
 The fakes check the peeling and the hand-over in process; one test runs the guard's own child
 command for a tiny CPU-sized run, without caffeinate, through the shared `children` helper.
 """
@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,8 +26,10 @@ import pytest
 from akeratos import cli, macops
 from akeratos.configs import BILLET_TWIN, LAUNCH, MODEL_10M, STARTER_LAUNCH, from_keys
 from akeratos.eval import heldout
+from akeratos.post import sft
+from akeratos.post.run import SFTRun
 from akeratos.table.config import TableConfig
-from akeratos.train import entry
+from akeratos.train import entry, fork
 from akeratos.train.loop import Run
 from akeratos.train.recipe import OptimConfig, RecipeConfig, steps_for
 from akeratos.train.saver import Checkpointer
@@ -41,8 +45,12 @@ BAKE_HELP = (
     "positional arguments:\n"
     "  COMMAND\n"
     "    train     train a named configuration: billet, billet-twin or starter\n"
+    "    midtrain  mid-training: cool a pinned run down on a data mix\n"
+    "    finetune  post-training: supervised fine-tuning from a checkpoint\n"
     "    evaluate  bits per byte on the held-out split\n"
     "    generate  greedy text from an export\n"
+    "    chat      talk with a post-trained model\n"
+    "    score     a model under lm-evaluation-harness 0.4.13\n"
     "    export    write a checkpoint's release folder\n"
     "    speedrun  train speedrun/train.py's model for 300 s and score it\n"
     "    bench     what the n-gram table costs per training step on this Mac\n\n"
@@ -50,7 +58,8 @@ BAKE_HELP = (
     "  -h, --help  show this help message and exit\n"
     "  --version   show program's version number and exit\n"
 )
-COMMANDS = ["train", "evaluate", "generate", "export", "speedrun", "bench"]
+COMMANDS = ["train", "midtrain", "finetune", "evaluate", "generate", "chat", "score", "export"]
+COMMANDS += ["speedrun", "bench"]
 TINY = [
     "table=false",
     "d_model=64",
@@ -282,3 +291,98 @@ def test_bake_has_these_commands_in_this_order_and_names_no_internal_module(
         assert out.startswith("usage: bake")
         assert "introspect" not in out
         assert "entry" not in out
+
+
+# ---- the later stages ------------------------------------------------------------------------
+
+MIDTRAIN = ["--from", "runs/billet", "--mix", "mix.json", "--out", "runs/mid", "--steps", "5"]
+FINETUNE = ["--base", "runs/mid", "--data", "chat/train", "--tokens", "1e6", "--rate", "0.5"]
+FINETUNE += ["--out", "runs/sft"]
+STAGE_ARGS = {"midtrain": MIDTRAIN, "finetune": FINETUNE}
+STAGE_MAINS = {"midtrain": (fork, Run), "finetune": (sft, SFTRun)}
+
+
+@pytest.mark.parametrize(("name", "module"), [("midtrain", fork), ("finetune", sft)])
+def test_a_later_stage_takes_its_modules_flags_then_the_cap_and_the_guard(name, module) -> None:
+    sub = flags_of(commands(cli.build_parser())[name])
+    assert sub[:-2] == flags_of(module._parser())
+    assert [f[0] for f in sub[-2:]] == [["--cache-limit-gb"], ["--guard"]]
+    assert sub[-2][2] == LAUNCH["cache_limit_gb"]
+
+
+def test_bake_train_has_the_path_overrides_and_a_later_stage_declares_each_once() -> None:
+    """`bake train`'s two flags follow `--guard`; a later stage's come from its own module."""
+    sub = commands(cli.build_parser())
+    train = [f[0] for f in flags_of(sub["train"])]
+    assert train[-3:] == [["--guard"], ["--attn-path"], ["--loss-path"]]
+    for name in STAGE_ARGS:
+        names = [f[0] for f in flags_of(sub[name])]
+        assert names.count(["--attn-path"]) == names.count(["--loss-path"]) == 1
+
+
+def test_midtrain_defaults_are_billets_launch_values_and_it_keeps_two_checkpoints() -> None:
+    a = fork._parser().parse_args(MIDTRAIN)
+    assert (a.rows, a.seq_len, a.ckpt_every, a.keep, a.buffer) == (2, 2048, 240, 2, 1000)
+    assert (a.rows, a.seq_len, a.ckpt_every) == (LAUNCH["rows"], LAUNCH["seq_len"], 240)
+    assert a.decay_steps is None  # 20% of the pinned step
+
+
+@pytest.mark.parametrize("name", ["midtrain", "finetune"])
+def test_a_later_stage_runs_in_process_or_under_the_guard(monkeypatch, name: str) -> None:
+    calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(cli, "run_trainer", lambda argv: calls.append(("trainer", argv)) or 3)
+    monkeypatch.setattr(macops, "main", lambda argv: calls.append(("guard", argv)) or 75)
+    args = STAGE_ARGS[name]
+    assert cli.main([name, *args]) == 3
+    assert cli.main([name, "--guard", *args[:2], "--cache-limit-gb", "2", *args[2:]]) == 75
+    stage = ["--entry", name, *args]
+    assert calls == [
+        ("trainer", ["--cache-limit-gb", "3.81", *stage]),
+        ("guard", ["--cache-limit-gb", "2.0", "--", *stage]),
+    ]
+
+
+@pytest.mark.parametrize("name", ["midtrain", "finetune"])
+def test_run_trainer_reaches_the_stages_main_with_its_flags_and_the_cap(
+    monkeypatch, name: str
+) -> None:
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    module, run_cls = STAGE_MAINS[name]
+    seen: list[tuple[list[str], object, object]] = []
+    caps: list[int | None] = []
+
+    def fake_main(argv, run_cls, saver_cls, clock=None, *, setup=None):
+        assert clock is None
+        assert setup is not None
+        seen.append((list(argv), run_cls, saver_cls))
+        setup()
+        return 0
+
+    monkeypatch.setattr(module, "main", fake_main)
+    monkeypatch.setattr(entry, "main", lambda *a, **k: pytest.fail("the trainer ran"))
+    monkeypatch.setattr(macops, "apply_cache_limit", caps.append)
+    assert cli.main([name, *STAGE_ARGS[name]]) == 0
+    assert seen == [(STAGE_ARGS[name], run_cls, Checkpointer)]
+    assert caps == [int(3.81 * 2**30)]
+
+
+def test_run_trainer_refuses_an_unknown_stage() -> None:
+    with pytest.raises(SystemExit) as done:
+        cli.run_trainer(["--entry", "pretrain", "--out", "o"])
+    assert done.value.code == 2
+
+
+@pytest.mark.parametrize("name", ["midtrain", "finetune"])
+def test_the_guards_child_reaches_a_later_stage_with_tf32_unset(name: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k != "MLX_ENABLE_TF32"}
+    child = [sys.executable, "-c", macops.RUN_TRAINER, "--entry", name, "--help"]
+    out = subprocess.run(child, capture_output=True, text=True, env=env, check=False)
+    assert out.returncode == 0, out.stderr
+    assert "--out" in out.stdout
+
+
+@pytest.mark.parametrize("module", ["akeratos.cli", "akeratos.train.fork", "akeratos.post.sft"])
+def test_importing_a_stages_command_loads_no_mlx(module: str) -> None:
+    code = f"import sys, {module}; print('mlx.core' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"

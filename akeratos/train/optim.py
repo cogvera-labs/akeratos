@@ -15,7 +15,7 @@ the table has its own row-wise Adam. The clip is a global FP32 norm over the den
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -297,10 +297,13 @@ class EMA:
         # (1 - β) by about 5e-4 of itself at β 0.99989.
         self.inc = mx.array(1.0 - beta, mx.float32)
         self.avg: dict[str, mx.array] = {}
+        self._step: Callable[[dict[str, mx.array], dict[str, mx.array]], dict[str, mx.array]] = (
+            mx.compile(lambda avg, p: {n: avg[n] + (p[n] - avg[n]) * self.inc for n in avg})
+        )
         self.reset(params)
 
     def _check(self, params: Mapping[str, mx.array]) -> None:
-        if set(params) != set(self.names):
+        if len(params) != len(self.names) or any(n not in params for n in self.names):
             extra = sorted(set(params) ^ self.names)[:8]
             raise ValueError(f"the EMA averages the dense weights only: {extra}")
 
@@ -312,9 +315,10 @@ class EMA:
     def update(self, params: Mapping[str, mx.array]) -> None:
         """Move the average toward `params` after a step that updated."""
         self._check(params)
-        for n, p in params.items():
-            a = self.avg[n]
-            self.avg[n] = a + (p.astype(mx.float32) - a) * self.inc
+        casted = {
+            n: (p if p.dtype == mx.float32 else p.astype(mx.float32)) for n, p in params.items()
+        }
+        self.avg = self._step(self.avg, casted)
         evaluate(self.avg)
 
 
@@ -325,3 +329,19 @@ def ema_for(
     if not r.ema:
         return None
     return EMA(params, ema_beta(o.tokens, o.tokens_per_update, r.ema_half_life), names)
+
+
+def bf16_cast_keys(
+    params: Mapping[str, mx.array], compute_dtype: str, accum: int
+) -> frozenset[str]:
+    """Keys of non-embedding weights cached in BF16 across accumulated micro-batches."""
+    if compute_dtype != "bfloat16" or accum <= 1:
+        return frozenset()
+    return frozenset(n for n in params if kind_of(n) not in ("embed", "value_embed"))
+
+
+def step_params(params: Params, cast_keys: frozenset[str]) -> Params:
+    """Cast non-embedding weights to BF16 once per optimizer step when accumulating."""
+    if not cast_keys:
+        return params
+    return {k: (v.astype(mx.bfloat16) if k in cast_keys else v) for k, v in params.items()}

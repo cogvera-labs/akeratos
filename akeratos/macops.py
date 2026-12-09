@@ -1,6 +1,7 @@
 """A guard that keeps a long training run safe on a laptop, and a reader of a Mac's hardware class.
 
-The guard launches the trainer (`akeratos/train/entry.py`) as its child, copies the
+The guard launches a training stage as its child: the trainer (`akeratos/train/entry.py`),
+or through the CLI the cool-down fork or fine-tuning (`cli.run_trainer`). It copies the
 child's output to its own, and polls the Mac's readings. Its rails stop the run, or warn, on
 battery power, heat, memory pressure, low disk, a low or falling charge and readings that stay
 unknown; after a battery stop it relaunches on AC, and the trainer resumes from its newest
@@ -33,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, STDOUT
 from types import FrameType
-from typing import Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple, Protocol, cast
 
 from akeratos.clock import Clock, SystemClock
 from akeratos.errors import ConfigError
@@ -73,6 +74,27 @@ _SWAP = re.compile(r"\bused = (\d+(?:\.\d+)?)([KMGT])")
 _UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 _CKPT = re.compile(r"ckpt-(\d+)")
 _PREFIX = {"term": "SIGTERM to the trainer: ", "stop": "STOP: ", "relaunch": "relaunch: "}
+
+
+@functools.cache
+def _clonefile() -> Callable[[bytes, bytes, int], int] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fn = libc.clonefile
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        return cast("Callable[[bytes, bytes, int], int]", fn)
+    except (OSError, AttributeError):
+        return None
+
+
+def clone_file(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` using APFS copy-on-write clonefile on macOS, falling back to copy2."""
+    fn = _clonefile()
+    if fn is None or fn(os.fsencode(src), os.fsencode(dst), 0) != 0:
+        shutil.copy2(src, dst)
 
 
 class Readings(NamedTuple):
@@ -756,7 +778,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _launchable(trainer: Sequence[str], guard: Guard, probes: Probes) -> Path | str:
-    """The trainer's `--out` when the guard may launch it, else why it refuses."""
+    """The trainer's `--out` when the guard may launch it, else why it refuses.
+
+    Every stage takes `--out` and `--ckpt-every`.
+    """
     p = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     p.add_argument("--out", type=Path)
     p.add_argument("--ckpt-every", type=int, default=10_000)  # entry's default
@@ -789,6 +814,8 @@ def main(argv: Sequence[str], probes: Probes | None = None, clock: Clock | None 
     if min(a.poll, a.ckpt_gb, 1 if cap is None else cap) <= 0 or a.max_relaunch < 0:
         parser.error("--poll, --ckpt-gb, --cache-limit-gb must be > 0 and --max-relaunch >= 0")
     trainer = list(argv[cut + 1 :])
+    if cap is None and "--entry" in trainer:  # without the cap the child is the plain trainer
+        parser.error("--entry needs --cache-limit-gb: the stages run through cli.run_trainer")
     probes = SystemProbes() if probes is None else probes
     guard = Guard(int(a.ckpt_gb * 1e9), allow_unknown=a.allow_unknown, max_relaunch=a.max_relaunch)
     out = _launchable(trainer, guard, probes)

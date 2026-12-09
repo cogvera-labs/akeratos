@@ -26,7 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "data" / "prepare_evals.py"
 ENTRY = Path(__file__).with_name("prep_evals_entry.py")
 REV = {t: hashlib.sha256(t.encode()).hexdigest()[:40] for t in TASKS}
-MAIN = {t: hashlib.sha256((t + "main").encode()).hexdigest()[:40] for t in TASKS}
+# ARC-Easy and ARC-Challenge share a repository, so a live `main` is a repository's.
+MAIN = {t: hashlib.sha256((s.repo + "main").encode()).hexdigest()[:40] for t, s in TASKS.items()}
+FIVE = ["arc_easy", "hellaswag", "lambada_openai", "piqa", "winogrande"]  # the first set's tasks
 Change = Callable[[dict[str, Any]], None]
 
 ROWS: dict[str, list[dict[str, Any]]] = {
@@ -54,6 +56,51 @@ ROWS: dict[str, list[dict[str, Any]]] = {
         for i in range(3)
     ],
     "lambada_openai": [{"text": f"the end of story {i}"} for i in range(6)],
+    "arc_challenge": [
+        {
+            "question": f"Hard Q{i}?",
+            "choices": {"text": ["x", "y", "z"], "label": ["1", "2", "3"]},
+            "answerKey": "3",
+        }
+        for i in range(2)
+    ],
+    "openbookqa": [
+        {
+            "id": f"o{i}",
+            "question_stem": f"Light comes from {i}",
+            "choices": {"text": ["a", "b", "c", "d"], "label": ["A", "B", "C", "D"]},
+            "answerKey": "D",
+        }
+        for i in range(2)
+    ],
+    "social_iqa": [
+        {
+            "context": f"C{i}.",
+            "question": "Why?",
+            "answerA": "a",
+            "answerB": "b",
+            "answerC": "c",
+            "label": "3",
+        }
+        for i in range(2)
+    ],
+    "boolq": [
+        {"question": f"is {i} odd", "passage": "P.", "idx": i, "label": i % 2} for i in range(3)
+    ],
+    "commonsense_qa": [
+        {
+            "id": f"c{i}",
+            "question": f"Where {i}?",
+            "question_concept": "x",
+            "choices": {"label": list("ABCDE"), "text": list("vwxyz")},
+            "answerKey": "E",
+        }
+        for i in range(2)
+    ],
+    "mmlu_continuation": [
+        {"question": f"M{i}?", "subject": "anatomy", "choices": ["1", "2", "3", "4"], "answer": 3}
+        for i in range(3)
+    ],
 }
 FILES = {
     "hellaswag": "data/validation-00000-of-00001.parquet",
@@ -61,6 +108,12 @@ FILES = {
     "piqa": "piqa_validation.parquet",  # baber/piqa's live main keeps its files at the root
     "winogrande": "winogrande_xl/validation-00000-of-00001.parquet",
     "lambada_openai": "data/lambada_test.jsonl",
+    "arc_challenge": "ARC-Challenge/test-00000-of-00001.parquet",
+    "openbookqa": "main/test-00000-of-00001.parquet",
+    "social_iqa": "data/validation-00000-of-00001-90bb85eab85fcfa8.parquet",  # lighteval/siqa's name
+    "boolq": "boolq/validation-00000-of-00001.parquet",
+    "commonsense_qa": "data/validation-00000-of-00001.parquet",
+    "mmlu_continuation": "all/test-00000-of-00001.parquet",
 }
 
 
@@ -83,7 +136,7 @@ def entry(path: str, data: bytes, lfs: bool) -> dict[str, Any]:
 
 
 def make_world(tmp: Path, **change: Change) -> Path:
-    """A fake Hub holding the five tasks' files; each `change` alters one task's repository."""
+    """A fake Hub holding the tasks' files; each `change` alters one task's repository."""
     src = tmp / "hub"
     repos: dict[str, Any] = {}
     for t, spec in TASKS.items():
@@ -102,11 +155,10 @@ def make_world(tmp: Path, **change: Change) -> Path:
         if "/" in FILES[t]:
             tree.append({"type": "folder", "path": FILES[t].rsplit("/", 1)[0]})
         info = {"gated": False, "private": False, "disabled": False, "license": spec.licence}
-        repos[spec.repo] = {
-            "info": {REV[t]: info | {"sha": REV[t]}, "main": info | {"sha": MAIN[t]}},
-            "tree": tree,
-            "files": {FILES[t]: str(f), "README.md": str(card)},
-        }
+        repo = repos.setdefault(spec.repo, {"info": {}, "tree": [], "files": {}})
+        repo["info"] |= {REV[t]: info | {"sha": REV[t]}, "main": info | {"sha": MAIN[t]}}
+        repo["tree"] = tree + [e for e in repo["tree"] if e["path"] != "README.md"]
+        repo["files"] |= {FILES[t]: str(f), "README.md": str(card)}
     for t, fn in change.items():
         fn(repos[TASKS[t].repo])
     world = tmp / "world.json"
@@ -123,8 +175,9 @@ def run(world: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False, env=env)
 
 
-def pins(rev: dict[str, str] | None = None) -> list[str]:
-    return ["--confirm-pins", *(f"{t}={r}" for t, r in sorted((rev or REV).items()))]
+def pins(rev: dict[str, str] | None = None, tasks: list[str] | None = None) -> list[str]:
+    rev = rev or REV
+    return ["--confirm-pins", *(f"{t}={rev[t]}" for t in sorted(tasks or rev))]
 
 
 def downloads(tmp: Path) -> int:
@@ -294,3 +347,69 @@ def test_the_output_root_must_be_outside_the_clone_and_hold_only_sets(tmp_path: 
     store_root = tmp_path / "mf-data"
     (store_root / "not-a-set").mkdir(parents=True)
     assert run(world, "check", "--out", str(store_root)).returncode == 73
+
+
+def test_the_first_five_tasks_alone_keep_their_set_id(tmp_path: Path) -> None:
+    world, out = make_world(tmp_path), tmp_path / "evals"
+    five = ["--tasks", *FIVE]
+    assert run(world, "fetch", "--out", str(out), *pins(tasks=FIVE)).returncode == 78  # all eleven
+    assert run(world, "fetch", "--out", str(out), *five, *pins(tasks=FIVE)).returncode == 0
+    assert run(world, "prepare", "--out", str(out), *five, *pins(tasks=FIVE)).returncode == 0
+    first = the_set(out)
+    m, _ = tasks.read_set(first)
+    rows: Any = m["tasks"]
+    assert sorted(rows) == FIVE
+    sources = {t: {k: v for k, v in r.items() if k not in DERIVED} for t, r in rows.items()}
+    items = {t: [tasks.render(t, row, i) for i, row in enumerate(ROWS[t])] for t in FIVE}
+    assert tasks.set_files(sources, items, "another commit")[0] == first.name
+    assert run(world, "fetch", "--out", str(out), *pins()).returncode == 0
+    assert run(world, "prepare", "--out", str(out), *pins()).returncode == 0
+    eleven = [p for p in out.iterdir() if p.name not in ("raw", first.name)]
+    assert len(eleven) == 1
+    m, _ = tasks.read_set(eleven[0])
+    rows = m["tasks"]
+    assert sorted(rows) == sorted(TASKS)
+    assert run(world, "check", "--out", str(out), "--tasks", "piqa", "piqa").returncode == 78
+
+
+DERIVED = ("kind", "metrics", "headline", "licence_expected", "n", "sha256")  # set_files adds these
+
+
+def unknown(repo: dict[str, Any]) -> None:
+    for v in repo["info"].values():
+        v["license"] = ["unknown"]
+
+
+def test_an_unknown_tag_stops_until_its_task_is_named(tmp_path: Path) -> None:
+    """OpenBookQA's card says "unknown"; the table holds its repository's Apache-2.0."""
+    world, out = make_world(tmp_path, openbookqa=unknown), tmp_path / "evals"
+    r = run(world, "check", "--out", str(out))
+    assert r.returncode == 77
+    assert "LICENCE MISMATCH: expected 'apache-2.0'" in r.stdout
+    assert run(world, "fetch", "--out", str(out), *pins()).returncode == 77
+    accept = ["--accept-licence", "openbookqa=unknown"]
+    assert run(world, "fetch", "--out", str(out), *pins(), *accept).returncode == 0
+    assert run(world, "prepare", "--out", str(out), *pins()).returncode == 0
+    m, _ = tasks.read_set(the_set(out))
+    rows: Any = m["tasks"]
+    assert rows["openbookqa"]["licence_override"] == "unknown"
+    assert rows["openbookqa"]["licence_expected"] == "apache-2.0"
+
+
+def non_commercial(repo: dict[str, Any]) -> None:
+    for v in repo["info"].values():
+        v["license"] = "cc-by-nc-4.0"
+
+
+def test_a_non_commercial_tag_is_refused_even_when_accepted(tmp_path: Path) -> None:
+    world, out = make_world(tmp_path, social_iqa=non_commercial), str(tmp_path / "evals")
+    r = run(world, "check", "--out", out)
+    assert r.returncode == 77
+    assert "NON-COMMERCIAL" in r.stdout
+    accept = ["--accept-licence", "social_iqa=cc-by-nc-4.0"]
+    r = run(world, "fetch", "--out", out, *pins(), *accept)
+    assert r.returncode == 77
+    assert "non-commercial" in r.stderr + r.stdout
+    assert downloads(tmp_path) == 0
+    world = make_world(tmp_path / "again")
+    assert run(world, "fetch", "--out", out, *pins(), *accept).returncode == 77  # the flag alone

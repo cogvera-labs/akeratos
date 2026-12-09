@@ -69,12 +69,17 @@ def restore(tree: dict[str, Any], flat: Mapping[str, mx.array]) -> None:
         node[leaf] = v
 
 
-def _sync(path: Path) -> None:
-    """Flush `path` to the drive.
+def _flush(path: Path) -> None:
+    """Flush OS dirty pages for `path` without forcing a per-file NVMe cache barrier."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-    On macOS a plain `fsync` does not flush the drive's cache, so `F_FULLFSYNC` is used where
-    `fcntl` has it (Apple's fsync(2) man page), else `fsync`.
-    """
+
+def _sync(path: Path) -> None:
+    """Flush `path` and the drive's volatile cache (`F_FULLFSYNC` on macOS, else `fsync`)."""
     fd = os.open(path, os.O_RDONLY)
     try:
         full = getattr(fcntl, "F_FULLFSYNC", None)
@@ -128,7 +133,7 @@ def save(
         write(tmp / sub)
     files: dict[str, int] = {}
     for p in sorted(tmp.rglob("*")):
-        _sync(p)
+        _flush(p)
         if p.is_file():
             files[p.relative_to(tmp).as_posix()] = p.stat().st_size
     doc: dict[str, Any] = {"format": FORMAT, "step": step, "files": files, "state": dict(state)}
@@ -248,6 +253,12 @@ def load(path: str | Path) -> Checkpoint:
     if doc is None or not complete(path):
         raise ValueError(f"incomplete checkpoint {path}")
     return Checkpoint(path, int(doc["step"]), cast(dict[str, Any], doc["state"]))
+
+
+def find(path: str | Path) -> Checkpoint | None:
+    """The checkpoint at `path`, or a run folder's newest complete one; None when neither."""
+    found = path if complete(path) else latest(path)
+    return None if found is None else load(found)
 
 
 def disk_note(path: Path) -> str | None:

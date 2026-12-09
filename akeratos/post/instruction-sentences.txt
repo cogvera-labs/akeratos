@@ -1,0 +1,136 @@
+words_fewer | Provide an answer with fewer than {n} words.  
+words_fewer | Please answer using fewer than {n} words.  
+words_fewer | Your answer must contain fewer than {n} words.  
+words_fewer | Could you give a response that has fewer than {n} words?  
+words_fewer | Limit your reply to under {n} words.  
+
+words_at_least | Write a reply that contains at least {n} words.  
+words_at_least | Please respond with at least {n} words.  
+words_at_least | The response should have at least {n} words.  
+words_at_least | Can you produce an answer with at least {n} words?  
+words_at_least | Ensure your answer includes a minimum of {n} words.  
+
+sentences_fewer | Supply an answer with fewer than {n} sentences.  
+sentences_fewer | Please keep the answer to fewer than {n} sentences.  
+sentences_fewer | Your answer must be composed of fewer than {n} sentences.  
+sentences_fewer | Could you give a response that contains fewer than {n} sentences?  
+sentences_fewer | Restrict your reply to under {n} sentences.  
+
+sentences_at_least | Write an answer of at least {n} sentences.  
+sentences_at_least | Please provide a response with at least {n} sentences.  
+sentences_at_least | The response should consist of at least {n} sentences.  
+sentences_at_least | Can you deliver an answer containing at least {n} sentences?  
+sentences_at_least | Make sure your answer includes a minimum of {n} sentences.  
+
+paragraphs_divided | Produce exactly {n} paragraphs, separating them with the markdown divider ***.  
+paragraphs_divided | Please format the answer into exactly {n} paragraphs using *** between them.  
+paragraphs_divided | The response must have exactly {n} paragraphs, divided by ***.  
+paragraphs_divided | Could you write the answer in exactly {n} paragraphs, each split by ***?  
+paragraphs_divided | Ensure there are {n} paragraphs, with *** as the separator.  
+
+paragraph_first_word | Write exactly {n} paragraphs, separated by two line breaks, and start paragraph {i} with the word {word}.  
+paragraph_first_word | Your answer should consist of {n} paragraphs, separated by a blank line, with paragraph {i} opening with {word}.  
+paragraph_first_word | Can you produce {n} paragraphs, using two line breaks between them, and have paragraph {i} start with {word}?  
+paragraph_first_word | Ensure there are {n} paragraphs, only double line breaks between them, and that paragraph {i} starts with {word}.  
+
+bullets_exactly | List exactly {n} bullet points using markdown asterisk format.  
+bullets_exactly | Please provide {n} bullet points, each beginning with "* ".  
+bullets_exactly | The response must contain {n} markdown bullets, starting with an asterisk and a space.  
+bullets_exactly | Could you give {n} bullet items formatted as "* " lines?  
+
+sections | Create exactly {n} sections, each beginning with {marker} followed by its number.  
+sections | Please structure the answer into {n} sections, prefixed by {marker} 1, {marker} 2, etc.  
+sections | Your answer should have {n} sections, each starting with {marker} and the section number.  
+sections | Can you produce {n} sections, each headed by {marker} then its sequential number?  
+sections | Ensure the output contains {n} sections, using {marker} 1, {marker} 2, and so on as headings.  
+
+keywords_include | Include the keywords {words} somewhere in your answer.  
+keywords_include | Please make sure the answer contains the keywords {words}.  
+keywords_include | The response must feature the keywords {words}.  
+keywords_include | Could you incorporate the keywords {words} into your answer?  
+keywords_include | Ensure that {words} appear within your reply.  
+
+keyword_at_least | Use the word {word} at least {n} times in your answer.  
+keyword_at_least | Please repeat the word {word} a minimum of {n} times in your response.  
+keyword_at_least | Can you include {word} at least {n} times in the reply?  
+keyword_at_least | Make sure the word {word} appears at least {n} times in the answer.  
+
+keyword_fewer | Ensure the word {word} appears fewer than {n} times in your answer.  
+keyword_fewer | Please limit the occurrence of {word} to less than {n} in the response.  
+keyword_fewer | The response must contain the word {word} under {n} times.  
+keyword_fewer | Could you keep the count of {word} below {n} in your answer?  
+keyword_fewer | Make sure {word} is used fewer than {n} times in the reply.  
+
+words_forbidden | Do not use any of the words {words} in your answer.  
+words_forbidden | Your answer must exclude the words {words}.  
+words_forbidden | Can you ensure that none of the words {words} appear in your reply?  
+words_forbidden | Ensure the response contains no occurrences of {words}.  
+
+letter_at_least | Include the letter {letter} at least {n} times in the answer.  
+letter_at_least | Please make sure the letter {letter} appears a minimum of {n} times.  
+letter_at_least | The response should contain the letter {letter} no fewer than {n} times.  
+letter_at_least | Could you use the letter {letter} at least {n} times in your reply?  
+letter_at_least | Ensure the letter {letter} occurs at least {n} times in the answer.  
+
+letter_fewer | Use the letter {letter} fewer than {n} times in your answer.  
+letter_fewer | Please keep the occurrence of the letter {letter} under {n}.  
+letter_fewer | The response must contain the letter {letter} less than {n} times.  
+letter_fewer | Can you limit the letter {letter} to fewer than {n} appearances?  
+letter_fewer | Make sure {letter} appears fewer than {n} times in the reply.  
+
+end_phrase | End your answer with the exact phrase {phrase} and nothing after it.  
+end_phrase | Please conclude the response with {phrase} and add no further text.  
+end_phrase | The answer should finish precisely with {phrase}.  
+end_phrase | Could you terminate your reply with the phrase {phrase} and nothing else?  
+end_phrase | Ensure the final words of your answer are exactly {phrase}.  
+
+quotation | Wrap the entire answer in double quotation marks.  
+quotation | Please enclose the whole response in double quotes.  
+quotation | Your answer must be surrounded by double quotation marks.  
+quotation | Can you present the answer with double quotation marks around it?  
+
+lowercase | Write the whole answer in English using only lowercase letters.  
+lowercase | Please compose your response entirely in lowercase English.  
+lowercase | The response should be in English and contain no capital letters.  
+lowercase | Could you give an answer that is fully lowercase in English?  
+
+uppercase | Write the entire answer in English using only capital letters.  
+uppercase | Please provide the response entirely in uppercase English.  
+uppercase | The answer must be in English and consist solely of capital letters.  
+uppercase | Can you deliver the reply with all letters in uppercase?  
+uppercase | Ensure your answer is written in uppercase English only.  
+
+capital_words_fewer | Include words written entirely in capital letters fewer than {n} times in the answer.  
+capital_words_fewer | Please keep fully capitalized words to less than {n} occurrences.  
+capital_words_fewer | Your reply should have fewer than {n} all-caps words.  
+capital_words_fewer | Could you limit the number of words in complete capitals to under {n}?  
+
+no_commas | Provide an answer that contains no commas at all.  
+no_commas | Please respond without using any commas.  
+no_commas | The response must be free of commas.  
+no_commas | Can you write the answer with absolutely no commas?  
+no_commas | Ensure your reply includes zero commas.  
+
+json | Output the entire answer wrapped in valid JSON format.  
+json | Please enclose the whole response inside a JSON object.  
+json | The answer should be presented as JSON, with optional markdown code fences allowed.  
+json | Could you return the reply formatted as JSON?  
+json | Ensure the complete output is a JSON block.  
+
+repeat_request | First repeat the request verbatim, then give the answer, with nothing preceding the repetition.  
+repeat_request | Please echo the exact request first, then provide the answer, without any extra text before the repeat.  
+repeat_request | Your answer must begin by repeating the request word for word, followed by the response.  
+repeat_request | Can you start your reply by copying the request exactly, then answer it, and include nothing else beforehand?  
+repeat_request | Ensure the response starts with an identical copy of the request and then continues with the answer.  
+
+two_responses | Give two different responses separated only by six asterisks (******).  
+two_responses | Please provide two distinct answers, separating them with ****** and nothing else.  
+two_responses | The reply should contain two separate responses divided by ******.  
+two_responses | Could you supply two answers, using ****** as the sole separator?  
+two_responses | Ensure you deliver two responses, split by exactly six asterisks.  
+
+language | Write the entire answer in {language} and in no other language.  
+language | Please compose the response solely in {language}.  
+language | Your answer must be exclusively in {language}.  
+language | Can you provide the answer in {language} only?  
+language | Ensure the whole reply is written in {language} and not in any other language.

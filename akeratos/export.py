@@ -41,6 +41,7 @@ SCHEMA = "metalforge.export/v1"
 ANY_MAJOR = re.compile(r"metalforge\.export/v([1-9][0-9]*)")  # a later major too
 CONFIG, SUMS, TOKENIZER, TABLE = "config.json", "SHA256SUMS", "tokenizer.json", "table"
 RUN, LOG = "logs/run.json", "logs/metrics.jsonl"  # the training logs, from the run directory
+BLEND = "blend.json"  # a blend's record, in place of a run's logs (`akeratos/post/blend.py`)
 WEIGHTS = {"raw": "dense.safetensors", "ema": "ema.safetensors"}
 CHUNK = 1 << 24  # bytes per read
 
@@ -56,7 +57,8 @@ def _copy(src: Path, dst: Path) -> str:
     return h.hexdigest()
 
 
-def _sha256(path: Path) -> str:
+def file_sha256(path: Path) -> str:
+    """The SHA-256 of the file at `path`, read in chunks."""
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
@@ -98,7 +100,8 @@ def _manifest(path: Path) -> object:
         raise ConfigError(f"{path}: {e}") from e
 
 
-def _tokenizer(path: Path) -> Tokenizer:
+def read_tokenizer(path: Path) -> Tokenizer:
+    """The tokenizer file at `path`; a missing or unreadable one raises `ConfigError`."""
     # `tokenizers` raises a plain Exception for a missing file and for one with no tokenizer.
     try:
         return Tokenizer.from_file(str(path))
@@ -113,7 +116,7 @@ def _check(out: Path, given: dict[str, Path], vocab: int) -> None:
     missing = [str(p) for p in given.values() if not p.is_file()]
     if missing:
         raise ConfigError(f"no such file: {', '.join(missing)}")
-    if _tokenizer(given[TOKENIZER]).get_vocab_size() != vocab:
+    if read_tokenizer(given[TOKENIZER]).get_vocab_size() != vocab:
         raise ConfigError(f"{given[TOKENIZER]}: not the model's {vocab}-token vocabulary")
 
 
@@ -122,7 +125,8 @@ def export(src: Path, out: Path, *, tokenizer: Path, licence: Path, notice: Path
 
     The run directory, `src`'s parent, gives the training logs: `metrics.jsonl` byte for byte, and
     `run.json` with each absolute path cut to its last part, in the JSON form `Run.manifest`
-    writes, so a run that names none ships its `run.json` byte for byte. Returns the SHA-256 of
+    writes, so a run that names none ships its `run.json` byte for byte. A blend's folder gives
+    its `BLEND` record, paths cut the same way, as `RUN`, and no `LOG`. Returns the SHA-256 of
     each file in `out` but `SUMS`, by its path in `out`.
     """
     try:
@@ -130,17 +134,21 @@ def export(src: Path, out: Path, *, tokenizer: Path, licence: Path, notice: Path
         cfg = from_keys(c.state["config"]["model"])
     except (KeyError, ValueError) as e:
         raise ConfigError(f"{src}: {e}") from e
-    manifest = _manifest(src.parent / "run.json")
     given = {TOKENIZER: tokenizer, "LICENSE": licence, "NOTICE": notice}
-    given[LOG] = src.parent / "metrics.jsonl"
+    if (src.parent / BLEND).is_file():  # a blend trained no step: its record is its log
+        manifest = _manifest(src.parent / BLEND)
+    else:
+        manifest = _manifest(src.parent / "run.json")
+        given[LOG] = src.parent / "metrics.jsonl"
     _check(out, given, cfg.vocab_size)
     out.mkdir(parents=True)
     sums = {n: _copy(src / n, out / n) for n in _shipped(src)}
     sums |= {n: _copy(p, out / n) for n, p in given.items()}
     weights = {k: v for k, v in WEIGHTS.items() if v in sums}
+    (out / RUN).parent.mkdir(exist_ok=True)  # a blend ships no `LOG` there
     (out / RUN).write_text(json.dumps(manifest, indent=1))
     (out / CONFIG).write_text(json.dumps(_config(c, weights), indent=1, sort_keys=True) + "\n")
-    sums |= {n: _sha256(out / n) for n in (RUN, CONFIG)}
+    sums |= {n: file_sha256(out / n) for n in (RUN, CONFIG)}
     (out / SUMS).write_text("".join(f"{h}  {n}\n" for n, h in sorted(sums.items())))
     # Read the folder back, so the files that ship hold the bytes the scorer read.
     verify(out)
@@ -157,7 +165,7 @@ def verify(path: Path) -> set[str]:
         raise DataMismatchError(f"{path / SUMS}: not one '<sha256>  <file>' line per file")
     listed = [line.split("  ", 1) for line in lines]
     for want, name in listed:
-        if not (path / name).is_file() or _sha256(path / name) != want:
+        if not (path / name).is_file() or file_sha256(path / name) != want:
             raise DataMismatchError(f"{path / name}: missing, or not the SHA-256 in {SUMS}")
     return {name for _, name in listed}
 
@@ -233,10 +241,24 @@ def load(path: Path, weights: str = "raw") -> Export:
         cfg = from_keys(run["model"])
         table = _table(path, run["table"]) if cfg.table else None
         params = load_safetensors(path / doc["weights"][weights])[0]
-        tok = _tokenizer(path / TOKENIZER)
+        tok = read_tokenizer(path / TOKENIZER)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as e:
         raise ConfigError(f"{path}: {e}") from e
     return Export(cfg, params, table, tok, run.get("post") is not None)
+
+
+def _gone(path: Path) -> str:
+    """For a blend whose linked table is gone, what is missing; otherwise nothing."""
+    for where in (path, path.parent):
+        try:
+            rec = json.loads((where / BLEND).read_text())
+        except (OSError, ValueError):
+            continue
+        doc = cast(dict[str, Any], rec) if isinstance(rec, dict) else {}
+        table = doc.get("table")
+        if isinstance(table, str) and not Path(table).is_dir():
+            return f"; it is a blend, and the table it reads, {table}, is gone"
+    return ""
 
 
 def checkpoint(path: Path) -> ckpt.Checkpoint:
@@ -248,14 +270,14 @@ def checkpoint(path: Path) -> ckpt.Checkpoint:
     scored by the commands that scored the checkpoint. A reader takes the EMA wherever its
     `WEIGHTS` file is, so the weight files must be the ones `CONFIG` names and `SUMS` lists.
     """
-    found = path if ckpt.complete(path) else ckpt.latest(path)
+    found = ckpt.find(path)
     if found is not None:
-        return ckpt.load(found)
+        return found
     try:
         doc = _read(path)
         step, run, named = int(doc["step"]), doc["config"], doc["weights"]
     except (OSError, KeyError, TypeError, ValueError) as e:
-        raise ConfigError(f"{path}: no complete checkpoint or export ({e})") from e
+        raise ConfigError(f"{path}: no complete checkpoint or export ({e}){_gone(path)}") from e
     listed = verify(path)
     held = {k: n for k, n in WEIGHTS.items() if (path / n).is_file()}
     if named != held or not listed >= set(held.values()):

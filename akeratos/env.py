@@ -1,7 +1,8 @@
 """The package's only access to the environment, and TF32 off before MLX is imported.
 
-It reads and writes one variable, `MLX_ENABLE_TF32`. `get` reads it and raises on any other
-name, so a typo cannot read silently. `set_tf32` writes it, and refuses once `mlx.core` is
+It writes one variable, `MLX_ENABLE_TF32`, and reads it, the two that keep the Hugging Face
+libraries offline, which `bake score` requires, and the three data roots `bake score` records.
+`get` raises on any other name, so a typo cannot read silently. `set_tf32` writes it, and refuses once `mlx.core` is
 imported, because MLX reads the variable once per process and a later change would have no
 effect. `tf32_off` sets it to "0" and runs first in any entry point, before `import mlx`.
 This file imports nothing from MLX.
@@ -14,7 +15,16 @@ import sys
 
 from akeratos.errors import ConfigError
 
-REGISTERED = frozenset({"MLX_ENABLE_TF32"})
+REGISTERED = frozenset(
+    {
+        "MLX_ENABLE_TF32",
+        "HF_HUB_OFFLINE",
+        "HF_DATASETS_OFFLINE",
+        "HF_HOME",
+        "HF_DATASETS_CACHE",
+        "NLTK_DATA",
+    }
+)
 
 
 def get(name: str) -> str | None:

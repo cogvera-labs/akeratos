@@ -16,6 +16,7 @@ NumPy and the standard library only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -23,12 +24,34 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from akeratos.data.packer import SEP_ID
+from akeratos.data.packer import RESERVED, SEP_ID
 from akeratos.errors import DataMismatchError
 
 U16 = np.dtype("<u2")
 U64 = np.dtype("<u8")
 SHARD_NAME = re.compile(r"[0-9]{6}\.bin")
+BYTE_LENGTHS = "token_bytes.u16"
+
+
+def token_bytes(store: Path, vocab: int) -> NDArray[np.int64]:
+    """Each id's raw byte length from `<store>/token_bytes.u16`, 0 for ids 0-16, checked.
+
+    A wrong file is refused rather than left to skew bits per byte.
+    """
+    path = store / BYTE_LENGTHS
+    if not path.is_file():
+        raise DataMismatchError(f"{path}: missing")
+    raw = path.read_bytes()
+    tb = np.frombuffer(raw, dtype=U16)
+    if len(tb) != vocab or tb[: RESERVED[1] + 1].any():
+        msg = f"{path}: {len(tb)} entries for a vocabulary of {vocab}, or bytes on ids 0-16"
+        raise DataMismatchError(msg)
+    root = store / "manifest.json"
+    if root.exists():
+        want = json.loads(root.read_text()).get("outputs", {}).get("token_bytes_sha256")
+        if want is not None and want != hashlib.sha256(raw).hexdigest():
+            raise DataMismatchError(f"{path}: SHA-256 differs from the root manifest's")
+    return tb.astype(np.int64)
 
 
 def _check_idx(idx: NDArray[np.uint64], tokens: int, where: Path) -> None:

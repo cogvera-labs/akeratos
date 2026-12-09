@@ -372,7 +372,7 @@ def bpb_of(trainer: Trainer, held: HeldOut, rows: int) -> float:
     for ids, targets, mask in held.batches(rows):
         z = trainer.logits(ids).astype(mx.float32)
         y = mx.array(targets.astype(np.int32))
-        n = mx.logsumexp(z, axis=-1) - mx.take_along_axis(z, y[..., None], axis=-1)[..., 0]
+        n = mx.fast.cross_entropy(mx.contiguous(z), y)
         nats.append(np.array(n).astype(np.float64)[mask > 0])
     return held.bpb(np.concatenate(nats))
 

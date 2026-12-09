@@ -5,6 +5,7 @@ Akeratos trains small language models from scratch on one Mac with MLX, to test 
 - [Billet and its twin](billet.md): the result and every readout.
 - [The analysis plan for Billet and its twin](analysis-plan.md): the comparison's rule, word for word.
 - [Reproduce Billet and its twin](reproduce.md): build the data, train both models and score them.
+- [Mid-training and post-training](stages.md): take either model through mid-training, fine-tuning, the weight blend and chat, and score each stage.
 - [The Mac speedrun](speedrun.md): the 5-minute track, sending a claim, and `bake bench`.
 - [The n-gram memory](learn/n-gram-memory.md): how the table finds, learns and stores its rows.
 - [Training on a Mac](learn/apple-silicon.md): unified memory, MLX, and long runs on a laptop.

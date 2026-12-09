@@ -16,6 +16,7 @@ and on the banded path elsewhere, and it scores in FP32 on the banded path.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 
@@ -24,7 +25,14 @@ import mlx.optimizers as optim
 import numpy as np
 from numpy.typing import NDArray
 
-from akeratos.flash import Bounds, attend, bounds, kernels_fit
+from akeratos.flash import (
+    Bounds,
+    attend,
+    bounds_pair,
+    kernels_fit,
+    softcap_ce,
+    softcap_ce_applies,
+)
 from akeratos.train.source import StepRows
 
 ROWS = 4  # rows per step
@@ -40,6 +48,7 @@ LR = 3e-3  # the peak learning rate
 VOCAB = 49_152  # SmolLM2's vocabulary
 SEP = 0  # <|endoftext|>: it opens each document
 MASKED_IDS = tuple(range(1, 17))  # reserved ids, never emitted: the head masks them out
+FIRST_LIVE_ID = 17  # the first non-reserved content token id
 GLOBAL_EVERY = 5  # every 5th layer and the last attend to the whole document
 THETA_LOCAL, THETA_GLOBAL = 1e4, 1e6  # RoPE bases on sliding and global layers
 EPS = 1e-5  # every RMSNorm's epsilon
@@ -51,6 +60,7 @@ BASE_D = 256  # the width the rates were tuned at; the hidden rate and the logit
 BETA1, ADAM_EPS, CLIP = 0.9, 1e-8, 1.0  # AdamW's beta1 and epsilon; the clip on the gradient norm
 
 EMBED = "emb.embed.weight"  # the tied matrix: the input embedding and the output head
+FUSE_PROJ_TOKENS = 64  # fuse Q/K/V projections when B * T >= threshold
 # Each parameter kind's optimiser group: only the hidden matrices take 256/d and the decay.
 GROUP_OF_KIND = {
     "attn": "hidden",
@@ -187,12 +197,13 @@ def x0(p: Params, ids: mx.array, dtype: mx.Dtype) -> mx.array:
     return rms_norm(gather(p[EMBED], ids, dtype), None)
 
 
+@functools.lru_cache(maxsize=4)
 def rope_freqs(glob: bool) -> mx.array:
     """The period of each pair (i, i + hd/2) of the half-split layout, FP32."""
     D = MODEL["head_dim"]
     theta = THETA_GLOBAL if glob else THETA_LOCAL
     periods = theta ** (np.arange(0, D, 2) / D)
-    return mx.array(periods.tolist(), dtype=mx.float32)
+    return mx.array(periods.astype(np.float32))
 
 
 def apply_rope(x: mx.array, freqs: mx.array) -> mx.array:
@@ -267,11 +278,14 @@ def build_masks(segment_ids: mx.array, fused: bool) -> dict[str, mx.array]:
     """
     seg = segment_ids.astype(mx.int32)
     if fused:
-        kinds = {"global": None, "sliding": WINDOW}
+        glob, slid = bounds_pair(seg, WINDOW)
+        if slid is None:
+            raise ValueError("sliding window bounds required")
         return {
-            f"{kind}.{name}": a
-            for kind, w in kinds.items()
-            for name, a in bounds(seg, w)._asdict().items()
+            "global.lo": glob.lo,
+            "global.qend": glob.qend,
+            "sliding.lo": slid.lo,
+            "sliding.qend": slid.qend,
         }
     if seg.shape[1] % WINDOW:
         raise ValueError(f"banded windows need T ({seg.shape[1]}) to be a multiple of {WINDOW}")
@@ -289,9 +303,24 @@ def attention(
     pre = f"layers.{i}.attn."
     B, T, _ = a_in.shape
     H, kv, hd = MODEL["n_heads"], MODEL["n_kv_heads"], MODEL["head_dim"]
-    q = mx.reshape(dense(a_in, p[pre + "q.weight"]), (B, T, H, hd))
-    k = mx.reshape(dense(a_in, p[pre + "k.weight"]), (B, T, kv, hd))
-    v = mx.reshape(dense(a_in, p[pre + "v.weight"]), (B, T, kv, hd))
+    if B * T >= FUSE_PROJ_TOKENS:
+        dt = a_in.dtype
+        w_qkv = mx.concatenate(
+            [
+                p[pre + "q.weight"].astype(dt),
+                p[pre + "k.weight"].astype(dt),
+                p[pre + "v.weight"].astype(dt),
+            ],
+            axis=0,
+        )
+        q_raw, k_raw, v_raw = mx.split(a_in @ w_qkv.T, [H * hd, H * hd + kv * hd], axis=-1)
+    else:
+        q_raw = dense(a_in, p[pre + "q.weight"])
+        k_raw = dense(a_in, p[pre + "k.weight"])
+        v_raw = dense(a_in, p[pre + "v.weight"])
+    q = mx.reshape(q_raw, (B, T, H, hd))
+    k = mx.reshape(k_raw, (B, T, kv, hd))
+    v = mx.reshape(v_raw, (B, T, kv, hd))
     q, k = rms_norm(q, p[pre + "q_norm.weight"]), rms_norm(k, p[pre + "k_norm.weight"])
     v = rms_norm(v, None)
     if ve is not None:
@@ -301,11 +330,11 @@ def attention(
     freqs = rope_freqs(glob)
     q = apply_rope(mx.transpose(q, (0, 2, 1, 3)), freqs)
     k = apply_rope(mx.transpose(k, (0, 2, 1, 3)), freqs)
-    v = mx.transpose(v, (0, 2, 1, 3))
     if fused:
         kind = "global" if glob else "sliding"
-        o = attend(q, k, v, Bounds(masks[kind + ".lo"], masks[kind + ".qend"]))  # [B, T, H, hd]
+        o = attend(q, k, v, Bounds(masks[kind + ".lo"], masks[kind + ".qend"]), native_v=True)
         return dense(mx.reshape(o, (B, T, H * hd)), p[pre + "o.weight"])
+    v = mx.transpose(v, (0, 2, 1, 3))
     scale = hd**-0.5
     sdpa = mx.fast.scaled_dot_product_attention
     if glob:
@@ -346,10 +375,11 @@ def hidden(
     return rms_norm(x, p["final_norm.weight"])
 
 
+@functools.lru_cache(maxsize=2)
 def masked_id_mask() -> mx.array:
     m = np.zeros((VOCAB,), np.bool_)
     m[list(MASKED_IDS)] = True
-    return mx.array(m.tolist(), mx.bool_)
+    return mx.array(m)
 
 
 def head_logits(p: Params, h: mx.array, masked: mx.array) -> mx.array:
@@ -371,6 +401,10 @@ def segment_ids(ids: NDArray[np.int32]) -> NDArray[np.int32]:
 # ---------------------------------------------------------------- the loss
 
 
+_MASKED_LUT = np.zeros((VOCAB,), dtype=np.bool_)
+_MASKED_LUT[list(MASKED_IDS)] = True
+
+
 def prepare(rows: StepRows) -> tuple[mx.array, ...]:
     """The step's inputs after the weights: ids, segment ids, targets, weights, live targets.
 
@@ -379,8 +413,9 @@ def prepare(rows: StepRows) -> tuple[mx.array, ...]:
     """
     t = np.asarray(rows.targets, np.int64)
     live = np.ones(t.shape, np.bool_) if rows.lmask is None else np.asarray(rows.lmask) > 0
-    keep = live & ~np.isin(t, MASKED_IDS)
-    targets, weights = np.where(keep, t, 0).astype(np.int32), keep.astype(np.float32)
+    safe = np.where(live, t, 0)
+    keep = live & ~_MASKED_LUT[safe]
+    targets, weights = np.where(keep, safe, 0).astype(np.int32), keep.astype(np.float32)
     n_valid = mx.array(float(weights.sum()), mx.float32)
     return (
         mx.array(rows.ids),
@@ -401,7 +436,14 @@ def loss_fn(
     fused: bool,
 ) -> mx.array:
     """The mean token cross-entropy over the live targets, from BF16 activations."""
-    z = head_logits(p, hidden(p, ids, segment_ids, mx.bfloat16, fused), masked_id_mask())
+    h = hidden(p, ids, segment_ids, mx.bfloat16, fused)
+    if fused and softcap_ce_applies(h):
+        z_raw = h @ p[EMBED].astype(h.dtype).T
+        tot = softcap_ce(
+            z_raw, targets, weights, masked_id_mask(), BASE_D / MODEL["d_model"], LOGIT_CAP, 0.0
+        )
+        return tot / n_valid
+    z = head_logits(p, h, masked_id_mask())
     nll = mx.fast.cross_entropy(mx.contiguous(z), targets)
     return (nll * weights.astype(mx.float32)).sum() / n_valid
 
@@ -494,6 +536,7 @@ class Reference:
         self.value_and_grad = mx.value_and_grad(loss_fn)
         self._grad_step = mx.compile(self.grad_step)
         self._apply = mx.compile(self.apply, inputs=self.states, outputs=self.states)
+        self._gpu_step = mx.compile(self.gpu_step, inputs=self.states, outputs=self.states)
 
     def grad_step(self, p: Params, *batch: mx.array) -> tuple[mx.array, Params, mx.array, mx.array]:
         """The loss, the FP32 gradients, each group's squared norm, and whether all are finite."""
@@ -511,10 +554,48 @@ class Reference:
             )
         return new
 
+    def gpu_step(
+        self, p: Params, ids: mx.array, seg: mx.array, raw_tg: mx.array, s_arr: mx.array
+    ) -> tuple[mx.array, Params]:
+        """Single-graph GPU step: target masking, fused loss+grads, clip, and guarded AdamW."""
+        keep = (raw_tg <= SEP) | (raw_tg >= FIRST_LIVE_ID)
+        targets = mx.where(keep, raw_tg, 0).astype(mx.int32)
+        weights = keep.astype(mx.float32)
+        n_valid = mx.sum(weights)
+        loss, grads = self.value_and_grad(p, ids, seg, targets, weights, n_valid, True)
+        sq = group_sq_norms(grads, self.names)
+        tot_sq = mx.sum(sq)
+        finite = mx.isfinite(loss) & mx.all(mx.isfinite(sq))
+        norm = mx.sqrt(tot_sq)
+        scale = mx.where(norm > 0.0, mx.minimum(1.0, CLIP / norm), 1.0)
+        new: Params = {}
+        for g, opt in self.opts.items():
+            ns = self.names[g]
+            old_step = opt.state["step"]
+            old_mv = {n: (opt.state[n]["m"], opt.state[n]["v"]) for n in ns}
+            opt.state["learning_rate"] = mx.array(self.peak[g], mx.float32) * s_arr
+            cand = opt.apply_gradients({n: grads[n] * scale for n in ns}, {n: p[n] for n in ns})
+            opt.state["step"] = mx.where(finite, opt.state["step"], old_step)
+            for n in ns:
+                opt.state[n]["m"] = mx.where(finite, opt.state[n]["m"], old_mv[n][0])
+                opt.state[n]["v"] = mx.where(finite, opt.state[n]["v"], old_mv[n][1])
+                new[n] = mx.where(finite, cand[n], p[n])
+        return loss, new
+
     def step(self, rows: StepRows, progress: float) -> float:
         """One optimiser step on `rows`; returns the loss. A non-finite step updates no weight."""
         s = rate(self.steps, progress)
         self.steps += 1
+        if self.fused and rows.lmask is None:
+            loss, self.params = self._gpu_step(
+                self.params,
+                mx.array(rows.ids),
+                mx.array(rows.segment_ids),
+                mx.array(rows.targets),
+                mx.array(s, mx.float32),
+            )
+            mx.eval(loss, self.params, self.states)
+            return float(loss)
         loss, grads, sq, finite = self._grad_step(self.params, *prepare(rows))
         mx.eval(loss, grads, sq, finite)
         if not bool(finite):

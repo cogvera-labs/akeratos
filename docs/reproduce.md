@@ -127,3 +127,5 @@ uv run --frozen --no-sync python -I scripts/analysis/analysis.py --out report.js
 ```
 
 `report.json` then holds the primary readout, `primary`, to set beside [the published one](https://github.com/cogvera-labs/akeratos/blob/main/results/billet/report.json). If yours differs, open an issue: that is a finding.
+
+[Mid-training and post-training](stages.md) takes both models on from their pinned checkpoints.

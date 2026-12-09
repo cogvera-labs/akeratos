@@ -28,6 +28,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 
 from akeratos import __version__, ckpt, cli, export
 from akeratos.configs import ModelConfig
+from akeratos.data import chat as chat_data
 from akeratos.errors import ConfigError, DataMismatchError
 from akeratos.eval import heldout, mc
 from akeratos.infer import greedy
@@ -484,6 +485,46 @@ def test_bake_generate_decodes_the_export_as_the_checkpoint_decodes(
     assert cli.main([*argv[:1], str(tmp_path / "none"), *argv[2:]]) == 78
     assert cli.main([*argv[:3], "w20 <|im_end|>"]) == 78
     assert "reserved" in capsys.readouterr().err
+
+
+def test_bake_generate_stops_at_the_trained_context_and_refuses_a_prompt_past_it(
+    run: Path,
+    given: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prompt and new tokens end at the context; `infer.greedy` itself knows no limit."""
+    out = tmp_path / "export"
+    export.export(run, out, **given)
+    c = ckpt.load(run)
+    e = export.load(out)
+    free = greedy(c.arrays("dense"), e.cfg, [0, 20, 21, 22], 9, table=load_table(c, e.cfg))
+    assert len(free.ids) > 2  # so a context with room for two new tokens is seen to cut it
+    argv = ["generate", str(out), "--prompt", "w20 w21 w22", "--max-tokens", "9", "--json"]
+    monkeypatch.setattr(chat_data, "MAX_DOC_TOKENS", 6)  # the prompt's four ids and two more
+    assert cli.main(argv) == 0
+    cut = json.loads(capsys.readouterr().out)
+    assert (cut["ids"], cut["stopped"]) == (list(free.ids[:2]), False)  # cut, not stopped
+    monkeypatch.setattr(chat_data, "MAX_DOC_TOKENS", 4)  # the prompt fills it
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"ids": [], "stopped": False, "text": ""}
+    monkeypatch.setattr(chat_data, "MAX_DOC_TOKENS", 3)
+    assert cli.main(argv) == 78
+    assert "4 ids pass the model's context of 3" in capsys.readouterr().err
+
+
+def test_bake_generate_refuses_a_prompt_id_past_the_models_vocabulary_in_one_line(
+    run: Path, given: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tokenizer.json swapped for a larger one gives ids the model has no row for."""
+    out = tmp_path / "export"
+    export.export(run, out, **given)
+    tokenizer(out / "tokenizer.json", [*WORDS, "beyond"])  # id 512, one past the model's 512
+    assert cli.main(["generate", str(out), "--prompt", "w20 beyond"]) == 78
+    err = capsys.readouterr().err
+    assert err == f"configuration error: prompt id {V} is past the model's {V} ids\n"
+    assert cli.main(["generate", str(out), "--prompt", "w20 w511", "--max-tokens", "1"]) == 0
 
 
 def test_bake_generate_refuses_a_broken_export_in_one_line(

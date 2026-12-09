@@ -314,3 +314,29 @@ def test_mtp_refuses_the_chunked_path() -> None:
             mx.ones((1, 4, 3)),
             mx.ones((3,)),
         )
+
+
+def test_chunked_loss_equals_unchunked_bf16() -> None:
+    """BF16 hidden state with hoisted embedding cast matches unchunked BF16 loss and grads."""
+    ids, tg = ref.batch(1)
+    lmask = np.ones(ids.shape)
+    lmask[0, :5] = 0
+    out = {}
+    for path in ("unchunked", "chunked"):
+        cfg = ref.tiny(table=False, **{"loss.path": path, "loss.chunk_tokens": 32, "loss.z": 1e-4})
+        params = init_params(cfg)
+        targets, weights = prepare_targets(tg, lmask, cfg)
+        t, w, x = mx.array(targets), mx.array(weights), mx.array(ids)
+        n = mx.array(float(weights.sum()))
+
+        def f(p, _cfg=cfg, _t=t, _w=w, _x=x, _n=n):
+            return loss_sum(p, _cfg, hidden(p, _cfg, _x, ref.seg(_x), mx.bfloat16), _t, _w) / _n
+
+        loss, g = mx.value_and_grad(f)(params)
+        out[path] = (
+            float(np.array(loss)),
+            {k: np.array(v, dtype=np.float64) for k, v in g.items()},
+        )
+    (la, ga), (lb, gb) = out["unchunked"], out["chunked"]
+    assert abs(la - lb) < 1e-4 * abs(la)
+    assert max(rel(gb[k], ga[k]) for k in ga) < 5e-3

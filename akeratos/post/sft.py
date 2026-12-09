@@ -1,16 +1,24 @@
-"""Supervised fine-tuning, the first two post-training stages, on a frozen table.
+"""Supervised fine-tuning, `bake finetune`: the first two post-training stages, on a frozen table.
 
 Stage 1 trains the chat format: whole conversations packed into rows, loss on answer tokens
-only, ids 1 and 2 unmasked and every other reserved id masked (`akeratos/post/run.py`). Stage
+only, ids 1 and 2 unmasked and every other reserved id masked (`akeratos/post/run.py`). `--attn-path`
+and `--loss-path` optionally override the base run's `attn.path` and `loss.path` (for
+example to switch a `banded`/`unchunked` base onto `fused`/`chunked`). Stage
 2 is safety fine-tuning, the same supervised stage from a stage-1 checkpoint on the safety set:
 refusals, deep-alignment recoveries, and benign and clinical over-refusal examples, in the same
 chat format with the store's masks. Every recipe switch starts at the base run's value, and a
 stage sets only what `_recipe` lists.
 
-Each checkpoint holds the frozen table, so it is whole for `eval.heldout`. Rerunning with the
-same run directory resumes, and a resume with another base or setting is refused. With held-out
-data the end of a stage writes `assistant_loss.json`; a sweep runs one stage per rate factor
-into `rate-<factor>/` and writes `sweep.json`.
+Each checkpoint holds the frozen table, so it is whole for `eval.heldout`. The run's `post`
+record names the split it read by the `documents_sha256` of the split's manifest, and a split
+whose manifest states none is refused. Rerunning with the same run directory resumes, and a
+resume with another base, split or setting is refused. With held-out data the end of a stage
+writes `assistant_loss.json`; a sweep runs one stage per rate factor into `rate-<factor>/` and
+writes `sweep.json`.
+
+The base is a pre-training run, from `bake train`, or a mid-training one, from `bake midtrain`.
+The module imports no MLX, so `bake --help` lists its flags without loading `mlx.core`. It also
+runs as `python -m akeratos.post.sft`.
 """
 
 from __future__ import annotations
@@ -20,12 +28,14 @@ import json
 import math
 import signal
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from akeratos.clock import Clock, SystemClock
+from akeratos.configs import ModelConfig
 from akeratos.configs import from_keys as model_from_keys
 from akeratos.data.packer import ExhaustedError
 from akeratos.env import tf32_off
@@ -33,7 +43,9 @@ from akeratos.errors import ConfigError, DataMismatchError
 from akeratos.post.data import (
     STAGE1_IDS,
     ChatSource,
+    Doc,
     documents,
+    documents_sha256,
     epochs_of,
     pack_rows,
     stage_config,
@@ -44,7 +56,9 @@ from akeratos.train.recipe import from_keys as recipe_from_keys
 from akeratos.train.recipe import steps_for
 
 if TYPE_CHECKING:
+    from akeratos.ckpt import Checkpoint
     from akeratos.post.run import SFTRun
+    from akeratos.table.table import Table
     from akeratos.train.loop import Run
     from akeratos.train.saver import Checkpointer
 
@@ -52,6 +66,7 @@ EXIT_OK, EXIT_STOPPED, EXIT_CONFIG, EXIT_DATA, EXIT_RESUMABLE = 0, 3, 78, 22, 75
 STAGES = (1, 2)  # supervised fine-tuning and the safety fork
 WARMUP_SHARE = 0.03  # 3% of the steps
 MIN_STEPS = 2  # warm-up and the decay each take at least one
+DESCRIPTION = "Post-training: stage 1 or 2 supervised fine-tuning on a frozen table."
 
 
 def _pairs(items: Sequence[str]) -> dict[str, Any]:
@@ -67,11 +82,8 @@ def _pairs(items: Sequence[str]) -> dict[str, Any]:
     return out
 
 
-def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="python -m akeratos.post.sft",
-        description="Stage 1 or 2 supervised fine-tuning on a frozen table.",
-    )
+def add_flags(p: argparse.ArgumentParser) -> None:
+    """The stage's flags, for its own parser and `bake finetune`'s."""
     p.add_argument("--stage", type=int, choices=STAGES, default=1, help="post.stage")
     p.add_argument("--base", type=Path, required=True, help="a checkpoint, run directory or export")
     p.add_argument("--weights", choices=("raw", "ema"), default="raw", help="the base's weights")
@@ -97,6 +109,25 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--print-every", type=int, default=10, help="a progress line every N steps")
     p.add_argument("--ckpt-every", type=int, default=50, help="save every N steps (0: none)")
     p.add_argument("--keep", type=int, default=1, help="complete checkpoints to keep")
+    p.add_argument(
+        "--attn-path",
+        choices=("banded", "masked", "fused"),
+        default=None,
+        help="override the base run's attn.path",
+    )
+    p.add_argument(
+        "--loss-path",
+        choices=("unchunked", "chunked"),
+        default=None,
+        help="override the base run's loss.path",
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m akeratos.post.sft", description=DESCRIPTION, allow_abbrev=False
+    )
+    add_flags(p)
     return p
 
 
@@ -147,6 +178,34 @@ def _check_base(stage: int, saved: dict[str, Any], where: Path) -> None:
         raise ConfigError(f"{where}: stage {stage} starts from {names[want]}; this is {found}")
 
 
+@dataclass(frozen=True)
+class _SharedSweep:
+    base: Checkpoint
+    cfg: ModelConfig
+    rendered: list[Doc]
+    held_rows: Any
+    table: Table | None
+    weights: Any
+
+
+def _resolve_model(a: argparse.Namespace, saved: dict[str, Any], base_path: Path) -> ModelConfig:
+    _check_base(a.stage, saved, base_path)
+    try:
+        cfg = stage_config(model_from_keys(saved["model"]), a.stage)
+        overrides = {
+            k: v
+            for k, v in (("attn_path", a.attn_path), ("loss_path", a.loss_path))
+            if v is not None
+        }
+        if overrides:
+            cfg = replace(cfg, **overrides).validate()
+    except (KeyError, ValueError, OverflowError) as e:
+        raise ConfigError(str(e)) from e
+    if not cfg.doc_mask:
+        raise ConfigError(f"{base_path}: mask.packing is causal; a stage packs on document masks")
+    return cfg
+
+
 def _stage(
     a: argparse.Namespace,
     run_cls: type[SFTRun],
@@ -154,20 +213,20 @@ def _stage(
     clock: Clock,
     factor: float,
     out: Path,
+    *,
+    shared: _SharedSweep | None = None,
 ) -> int:
     """One stage at `factor` into `out`; returns its exit code."""
-    base = run_cls.base_checkpoint(a.base)
+    base = shared.base if shared is not None else run_cls.base_checkpoint(a.base)
     saved = base.state["config"]
-    _check_base(a.stage, saved, base.path)
+    cfg = shared.cfg if shared is not None else _resolve_model(a, saved, base.path)
     try:
-        cfg = stage_config(model_from_keys(saved["model"]), a.stage)
         o, r = recipe_from_keys(_recipe(a, saved, factor))
         seeds = run_seeds(a.seed)
     except (KeyError, ValueError, OverflowError) as e:
         raise ConfigError(str(e)) from e
-    if not cfg.doc_mask:  # packed conversations would attend to each other
-        raise ConfigError(f"{base.path}: mask.packing is causal; a stage packs on document masks")
-    rendered = documents(a.data, cfg.vocab_size)
+    rendered = shared.rendered if shared is not None else documents(a.data, cfg.vocab_size)
+    data = {"documents_sha256": documents_sha256(a.data)}  # refused before the run is made
     epochs = epochs_of(a.data) if a.epochs is None else a.epochs
     saver = saver_cls(out, a.ckpt_every, a.keep, _say)
     state = saver.source_state()
@@ -176,12 +235,17 @@ def _stage(
     ds, ep = seeds["data_seed"], epochs
     source = ChatSource(rendered, a.rows, a.seq_len, data_seed=ds, epochs=ep, state=state)
     need = steps_for(a.tokens, o.tokens_per_update) * a.accum * a.rows
-    have = ChatSource(rendered, a.rows, a.seq_len, data_seed=ds, epochs=ep).rows_available()
+    have = source.rows_available()
     _say(f"data: {len(rendered) - source.dropped} documents, {source.dropped} longer than a row")
     if need > have:
         msg = f"the budget needs {need:,} rows; {epochs} epoch(s) of the data fill {have:,}"
         raise ConfigError(msg)
-    table = run_cls.table_of(saver.resumed or base, cfg)
+    if saver.resumed is not None:
+        table = run_cls.table_of(saver.resumed, cfg)
+    elif shared is not None:
+        table = shared.table
+    else:
+        table = run_cls.table_of(base, cfg)
     post = {
         "stage": a.stage,
         "base": str(base.path),
@@ -189,9 +253,11 @@ def _stage(
         "weights": a.weights,
         "rate_factor": factor,
         "unmasked": list(STAGE1_IDS),
-        "filter": a.filter == "on",  # recorded only: the chat data marks no factual item
+        "filter": a.filter == "on",
         "epochs": epochs,
+        "data": data,  # the same on every Mac: no path, so two arms' records compare equal
     }
+    pre_w = shared.weights if shared is not None else None
     run = run_cls(
         cfg,
         o,
@@ -207,21 +273,22 @@ def _stage(
         compute_dtype=a.compute_dtype or saved["compute_dtype"],
         accum=a.accum,
         meta={"minutes": a.minutes},
+        preloaded_weights=pre_w,
     )
     saver.attach(run)
     _say(f"stage {a.stage} at {factor:g} x the base peak: {run.sched.steps:,} steps into {out}")
     code = _drive(a, run, saver, clock)
     if a.heldout is not None and code in (EXIT_OK, EXIT_STOPPED):
-        loss = _heldout_loss(a, run, cfg.vocab_size)
+        rows = (
+            shared.held_rows
+            if shared is not None
+            else pack_rows(documents(a.heldout, cfg.vocab_size), a.seq_len)
+        )
+        loss = run.assistant_loss(rows, a.rows)
         rec = {"rate_factor": factor, "step": run.step_no, "assistant_loss": loss}
         (out / "assistant_loss.json").write_text(json.dumps(rec) + "\n")
         _say(f"held-out assistant loss {loss:.4f}")
     return code
-
-
-def _heldout_loss(a: argparse.Namespace, run: SFTRun, vocab: int) -> float:
-    rows = pack_rows(documents(a.heldout, vocab), a.seq_len)
-    return run.assistant_loss(rows, a.rows)
 
 
 def _drive(a: argparse.Namespace, run: SFTRun, saver: Checkpointer, clock: Clock) -> int:
@@ -273,10 +340,20 @@ def _sweep(
         factors = sorted({float(f) for f in a.sweep.split(",")})
     except ValueError as e:
         raise ConfigError(f"--sweep {a.sweep!r}: {e}") from e
+    base = run_cls.base_checkpoint(a.base)
+    cfg = _resolve_model(a, base.state["config"], base.path)
+    shared = _SharedSweep(
+        base=base,
+        cfg=cfg,
+        rendered=documents(a.data, cfg.vocab_size),
+        held_rows=pack_rows(documents(a.heldout, cfg.vocab_size), a.seq_len),
+        table=run_cls.table_of(base, cfg),
+        weights=run_cls.prepared_weights(base, a.weights, a.stage),
+    )
     losses: dict[str, float] = {}
     for f in factors:
         out = a.out / f"rate-{f:g}"
-        code = _stage(a, run_cls, saver_cls, clock, f, out)
+        code = _stage(a, run_cls, saver_cls, clock, f, out, shared=shared)
         if code != EXIT_OK:
             return code
         losses[f"{f:g}"] = json.loads((out / "assistant_loss.json").read_text())["assistant_loss"]
@@ -292,16 +369,21 @@ def main(
     run_cls: type[SFTRun],
     saver_cls: type[Checkpointer],
     clock: Clock | None = None,
+    *,
+    setup: Callable[[], None] | None = None,
 ) -> int:
     """Parse the flags and run the stage or the sweep; returns the exit code.
 
     `run_cls` is `post.run.SFTRun` and `saver_cls` the `Checkpointer`; the caller imports them,
     and with them MLX, only after `tf32_off()`, as this module's own entry does. `clock` is the
-    `SystemClock` unless a test passes a fake.
+    `SystemClock` unless a test passes a fake. `setup` runs once before the first MLX allocation:
+    the CLI caps MLX's cache there (`cli.run_trainer`).
     """
     a = _parser().parse_args(argv)
     try:
         tf32_off()
+        if setup is not None:
+            setup()
         clock = SystemClock() if clock is None else clock
         if a.sweep is not None:
             return _sweep(a, run_cls, saver_cls, clock)
