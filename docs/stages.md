@@ -7,7 +7,24 @@ The commands are written for the twin. For Billet, read `~/mf-runs/billet` for `
 ## What you need
 
 - Billet's or the twin's run folder, the store `~/mf-data/9545f2d205efd574` and its data environment `~/.venvs/mf-data`, from `reproduce.md`.
-- The chat store `~/mf-sft/sft-2b9c4d1ad3fbd87d`: 71,181 training conversations and 714 held-out ones in the chat format, each answer's tokens marked for the loss. It holds conversations from `OpenAssistant/oasst2`, written by people, and Qwen3-32B's and gpt-oss-120b's answers from `allenai/Dolci-DPO-Model-Response-Pool`; its `manifest.json` names each source's commit. The script that built it is not part of the public repository yet, so a reader cannot build the store, and every section from 3 on depends on it.
+- The chat store `~/mf-sft/sft-2b9c4d1ad3fbd87d`: 71,181 training conversations and 714 held-out ones in the chat format, each answer's tokens marked for the loss. It holds conversations from `OpenAssistant/oasst2`, written by people, and Qwen3-32B's and gpt-oss-120b's answers from `allenai/Dolci-DPO-Model-Response-Pool`; its `manifest.json` names each source's commit. [`scripts/data/prepare_chat.py`](../scripts/data/prepare_chat.py) builds it from those commits in the data environment:
+
+  ```sh
+  ~/.venvs/mf-data/bin/python -I -B scripts/data/prepare_chat.py check --out ~/mf-sft
+  ~/.venvs/mf-data/bin/python -I -B scripts/data/prepare_chat.py fetch --out ~/mf-sft --confirm-pins OpenAssistant/oasst2=179dd21fc55192153d94adb0e0ce8f69e222bf75 allenai/Dolci-DPO-Model-Response-Pool=0337e3ae3fe55b47bf5aab317124c921b531fd54 HuggingFaceTB/SmolLM2-135M=93efa2f097d58c2a74874c7e644dbc9b0cee75a2 --allow-unsafe-file qwen3-no_reasoning-32b/data.parquet --allow-unsafe-file gpt-120b/data.parquet
+  ~/.venvs/mf-data/bin/python -I -B scripts/data/prepare_chat.py collect --out ~/mf-sft
+  curl -fL --create-dirs -o ~/mf-decontam/sft.decontam.json https://github.com/cogvera-labs/akeratos/releases/download/v0.1.0/sft.decontam.json
+  ~/.venvs/mf-data/bin/python -I -B scripts/data/prepare_chat.py prepare --out ~/mf-sft --text ~/mf-sft/sft-text/2f7d3d1c06eb0e18 --decontam ~/mf-decontam/sft.decontam.json
+  ~/.venvs/mf-data/bin/python -I -B scripts/data/prepare_chat.py verify --out ~/mf-sft --store ~/mf-sft/sft-167427e31da672ed
+  mv ~/mf-sft/sft-167427e31da672ed ~/mf-sft/sft-2b9c4d1ad3fbd87d
+  ```
+
+  - `check` prints each source's live commit and writes nothing; `fetch` takes the store's commits, as written.
+  - `fetch` downloads 8.8 GB and checks each file's size and hash. The Hub had not scanned the pool's two files on 2026-10-21, and the two `--allow-unsafe-file` flags allow them by name. The text set's name hashes the flags, so pass them even if the Hub has scanned the files since.
+  - `collect` keeps only text under a permissive licence, written by people or by a model released under Apache-2.0 or MIT: OASST2's top-ranked English conversations, then the pool's answers to English WildChat prompts, one a prompt, until 30M training tokens. It writes `~/mf-sft/sft-text/2f7d3d1c06eb0e18`, in about 30 minutes on one core, and peaks at 38 GB of memory.
+  - `sft.decontam.json`, an asset of the v0.1.0 release with SHA-256 `454d287e5bfca106…`, lists the 8,780 conversations that share 13 consecutive token ids with the store's training split or with an item of HellaSwag, ARC-Easy, PIQA, WinoGrande or LAMBADA. `prepare` leaves them out.
+  - `prepare` writes `~/mf-sft/sft-167427e31da672ed` in half a minute. A store's name hashes its drop list's bytes: the run's copy of the list named the data store by its absolute path, where the release's copy writes `~/mf-data/9545f2d205efd574`. So the run's store is `sft-2b9c4d1ad3fbd87d`, the name `m1.json` and the commands below use. The two hold the same files but for `manifest.json`, and the last line gives yours that name. A set made from it (section 4) records your store's fingerprint, not the run's.
+  - `verify` re-hashes every file and re-checks every document's format and provenance.
 - The scoring environment: the package's `eval` and `ifeval` extras, which hold lm-evaluation-harness 0.4.13 and IFEval's checker. Installing `ifeval` builds `langdetect` from source.
 
   ```sh
@@ -15,7 +32,7 @@ The commands are written for the twin. For Billet, read `~/mf-runs/billet` for `
   ```
 
 - The evaluation data of section 8's first two blocks. The fine-tuning set's checks in section 4 read it.
-- About 1 GB of downloads: 0.93 GB of mid-training text, 14 MB of task items and 16 MB of lm-evaluation-harness's task data.
+- About 9.8 GB of downloads: 8.8 GB for the chat store, 0.93 GB of mid-training text, 14 MB of task items and 16 MB of lm-evaluation-harness's task data.
 
 ## Time and memory
 
