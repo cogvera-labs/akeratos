@@ -8,9 +8,9 @@ authors:
     family-names: "Nicklin"
     affiliation: "Cogvera Labs"
     orcid: "https://orcid.org/0009-0006-6658-6560"
-version: "0.1.1"
+version: "0.2.0"
 doi: 10.5281/zenodo.24211848
-date-released: "2026-11-22"
+date-released: "2026-12-12"
 license: Apache-2.0
 repository-code: "https://github.com/cogvera-labs/akeratos"
 keywords:
